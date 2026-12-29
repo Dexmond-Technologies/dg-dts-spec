@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dexmond.com/standards/dg-dts/dg-dts-assessment.schema.json",
+  "title": "DG-DTS v1.0-draft Assessment Receipt",
+  "description": "Machine-readable schema for DNSSEC trust assurance evaluations conforming to DG-DTS v1.0-draft (proposed open technical framework — not a regulatory certification).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "standard",
+    "scoringEngineVersion",
+    "evaluatedAt",
+    "domain",
+    "classification",
+    "authoritativeSigning",
+    "recursiveValidation",
+    "scores",
+    "dimensions",
+    "assuranceLevel",
+    "blockReasons",
+    "isRegulatoryCertification",
+    "scopeDisclaimer"
+  ],
+  "properties": {
+    "standard": { "type": "string", "minLength": 1 },
+    "scoringEngineVersion": { "type": "string", "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[a-zA-Z0-9.-]+)?$" },
+    "evaluatedAt": { "type": "string", "format": "date-time" },
+    "domain": { "type": ["string", "null"] },
+    "classification": {
+      "type": "string",
+      "enum": ["UNASSESSED", "UNSIGNED", "SIGNED_VALIDATED", "SIGNED_NOT_VALIDATING", "SIGNED_BROKEN", "INDETERMINATE"]
+    },
+    "authoritativeSigning": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "dnskeyCount", "hasKskZskSeparation", "cdsPublished"],
+      "properties": {
+        "state": { "type": "string", "enum": ["UNKNOWN", "PRESENT", "ABSENT"] },
+        "dnskeyCount": { "type": "integer", "minimum": 0 },
+        "hasKskZskSeparation": { "type": "boolean" },
+        "cdsPublished": { "type": "boolean" }
+      }
+    },
+    "recursiveValidation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "validatedResolvers", "totalResolversChecked"],
+      "properties": {
+        "state": {
+          "type": "string",
+          "enum": ["UNKNOWN", "VALIDATING", "FAILED_BOGUS", "PARTIAL_DISAGREEMENT", "UNSIGNED_INSECURE", "NOT_VALIDATING"]
+        },
+        "validatedResolvers": { "type": "integer", "minimum": 0 },
+        "totalResolversChecked": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "scores": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["deployment", "cryptographicHygiene", "operationalReliability", "domainCoverage", "overallAssurance"],
+      "properties": {
+        "deployment": { "$ref": "#/$defs/nullableScore" },
+        "cryptographicHygiene": { "$ref": "#/$defs/nullableScore" },
+        "operationalReliability": { "$ref": "#/$defs/nullableScore" },
+        "domainCoverage": { "$ref": "#/$defs/nullableScore" },
+        "overallAssurance": { "$ref": "#/$defs/nullableScore" }
+      }
+    },
+    "dimensions": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["technical", "governance"],
+      "properties": {
+        "technical": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "deploymentCoverage",
+            "chainOfTrust",
+            "algorithmHygiene",
+            "keyManagement",
+            "signatureLifecycle",
+            "delegationConsistency",
+            "infrastructureResilience",
+            "recursiveValidation"
+          ],
+          "properties": {
+            "deploymentCoverage": { "$ref": "#/$defs/nullableScore" },
+            "chainOfTrust": { "$ref": "#/$defs/nullableScore" },
+            "algorithmHygiene": { "$ref": "#/$defs/nullableScore" },
+            "keyManagement": { "$ref": "#/$defs/nullableScore" },
+            "signatureLifecycle": { "$ref": "#/$defs/nullableScore" },
+            "delegationConsistency": { "$ref": "#/$defs/nullableScore" },
+            "infrastructureResilience": { "$ref": "#/$defs/nullableScore" },
+            "recursiveValidation": { "$ref": "#/$defs/nullableScore" }
+          }
+        },
+        "governance": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "operationalMonitoring",
+            "incidentDetectionRecovery",
+            "changeManagement",
+            "evidenceAuditability"
+          ],
+          "properties": {
+            "operationalMonitoring": { "$ref": "#/$defs/nullableScore" },
+            "incidentDetectionRecovery": { "$ref": "#/$defs/nullableScore" },
+            "changeManagement": { "$ref": "#/$defs/nullableScore" },
+            "evidenceAuditability": { "$ref": "#/$defs/nullableScore" }
+          }
+        }
+      }
+    },
+    "assuranceLevel": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["level", "code", "label", "isRegulatoryCertification"],
+      "properties": {
+        "level": { "type": "integer", "minimum": 0, "maximum": 5 },
+        "code": {
+          "type": "string",
+          "enum": [
+            "LEVEL_0_UNASSESSED",
+            "LEVEL_1_DNSSEC_OBSERVED",
+            "LEVEL_2_DNSSEC_VALIDATED",
+            "LEVEL_3_CONTINUOUSLY_MONITORED",
+            "LEVEL_4_OPERATIONALLY_ASSURED",
+            "LEVEL_5_INDEPENDENTLY_VERIFIED"
+          ]
+        },
+        "label": { "type": "string", "minLength": 1 },
+        "isRegulatoryCertification": { "const": false }
+      }
+    },
+    "blockReasons": { "type": "array", "items": { "type": "string" } },
+    "isRegulatoryCertification": { "const": false },
+    "scopeDisclaimer": { "type": "string", "minLength": 1 }
+  },
+  "$defs": {
+    "nullableScore": { "type": ["integer", "null"], "minimum": 0, "maximum": 100 }
+  }
+}

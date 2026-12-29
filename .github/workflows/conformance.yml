@@ -1,0 +1,46 @@
+name: DG-DTS Conformance & Draft Checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Verify JSON syntax, RFC 7991 XML refs, and clean-room Python 22/22 conformance
+        run: |
+          python3 -B -c "
+          import hashlib, json, pathlib, xml.etree.ElementTree as ET
+          for p in [
+              'schema/dg-dts-assessment.schema.json',
+              'conformance/vectors.json',
+              'crosswalk/REGULATORY-CROSSWALK.json',
+          ]:
+              json.loads(pathlib.Path(p).read_text(encoding='utf-8'))
+              print('JSON_OK', p)
+          root = ET.parse('draft/draft-dexmond-dns-trust-standard-00.xml').getroot()
+          assert root.tag == 'rfc' and root.attrib['version'] == '3'
+          assert root.find('./front/seriesInfo') is None
+          refs = {r.attrib['anchor'] for r in root.findall('.//reference')}
+          xrefs = {x.attrib['target'] for x in root.findall('.//xref')}
+          assert not (refs - xrefs), f'Unused refs: {refs - xrefs}'
+          assert not (xrefs - refs), f'Missing refs: {xrefs - refs}'
+          print('XML_RFC7991_OK refs=', len(refs), 'xrefs=', len(xrefs))
+          print('VECTORS_SHA256=', hashlib.sha256(pathlib.Path('conformance/vectors.json').read_bytes()).hexdigest())
+          "
+          python3 -B reference/python/dg_dts_verifier.py \
+            --vectors conformance/vectors.json \
+            --schema schema/dg-dts-assessment.schema.json
