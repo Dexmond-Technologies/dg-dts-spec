@@ -154,6 +154,15 @@ def build_unassessed(now_ms: float, reason: str) -> dict[str, Any]:
     }
 
 
+def _safe_int(val: Any) -> tuple[int, bool]:
+    """Return (int_val, is_valid). Rejects bool, float, and non-numeric strings."""
+    if val is None:
+        return 0, True
+    if isinstance(val, bool) or not isinstance(val, int):
+        return 0, False
+    return val, True
+
+
 def evaluate_dns_trust_score(params: dict[str, Any], *, now_ms: float | None = None) -> dict[str, Any]:
     if now_ms is None:
         now_ms = datetime.datetime.now(tz=datetime.timezone.utc).timestamp() * 1000.0
@@ -166,32 +175,35 @@ def evaluate_dns_trust_score(params: dict[str, Any], *, now_ms: float | None = N
     dnssec = report.get("dnssec") if isinstance(report.get("dnssec"), dict) else {}
     nameservers = report.get("nameservers") if isinstance(report.get("nameservers"), list) else []
     ns_count = len(nameservers)
-    ds_count = int(dnssec.get("dsCount") or 0)
-    matched_ds_count = int(dnssec.get("matchedDsCount") or 0)
-    dnskey_count = int(dnssec.get("dnskeyCount") or 0)
-    validated_resolvers = int(dnssec.get("validatedByResolvers") or 0)
-    total_resolvers = int(dnssec.get("totalResolversChecked") or 0)
+    ds_count, ds_ok = _safe_int(dnssec.get("dsCount"))
+    matched_ds_count, mds_ok = _safe_int(dnssec.get("matchedDsCount"))
+    dnskey_count, dk_ok = _safe_int(dnssec.get("dnskeyCount"))
+    validated_resolvers, vr_ok = _safe_int(dnssec.get("validatedByResolvers"))
+    total_resolvers, tr_ok = _safe_int(dnssec.get("totalResolversChecked"))
     published_ds = dnssec.get("publishedDs") if isinstance(dnssec.get("publishedDs"), list) else []
     dnskeys = dnssec.get("dnskeys") if isinstance(dnssec.get("dnskeys"), list) else []
-    active_zone_keys = [k for k in dnskeys if k.get("isZoneKey") is not False and not k.get("isRevoked")]
+    # Fail closed: require explicit isZoneKey is True (never assume omitted isZoneKey is valid).
+    active_zone_keys = [k for k in dnskeys if isinstance(k, dict) and k.get("isZoneKey") is True and k.get("isRevoked") is not True]
 
-    invalid_resolver_count = validated_resolvers < 0 or total_resolvers < 0 or validated_resolvers > total_resolvers
+    invalid_counts = not (ds_ok and mds_ok and dk_ok and vr_ok and tr_ok)
+    invalid_resolver_count = invalid_counts or validated_resolvers < 0 or total_resolvers < 0 or validated_resolvers > total_resolvers
     is_unreachable = report.get("status") == "UNREACHABLE" or "DOMAIN_NXDOMAIN" in finding_codes
+    is_parent_signed_subdomain = (not is_unreachable) and ("NOT_ZONE_APEX" in finding_codes) and ds_count == 0 and dnskey_count == 0 and validated_resolvers > 0
     is_orphan_ds = (not is_unreachable) and ds_count > 0 and dnskey_count == 0
     is_broken = bool(
         {"DNSSEC_SERVFAIL", "DS_DNSKEY_MISMATCH", "DNSKEY_MISSING_AT_DNS_HOST", "RRSIG_EXPIRED", "RRSIG_NOT_YET_VALID", "RRSIG_INVALID_WINDOW"} & finding_codes
         or is_orphan_ds
-        or (report.get("status") == "BROKEN" and not is_unreachable and (ds_count > 0 or dnskey_count > 0))
+        or (report.get("status") == "BROKEN" and not is_unreachable)
     )
-    is_unsigned = (not is_unreachable) and (not is_broken) and (not invalid_resolver_count) and ds_count == 0 and dnskey_count == 0
-    is_half_signed = (not is_unsigned) and (not invalid_resolver_count) and dnskey_count > 0 and ds_count == 0
+    is_unsigned = (not is_unreachable) and (not is_broken) and (not invalid_resolver_count) and (not is_parent_signed_subdomain) and ds_count == 0 and dnskey_count == 0
+    is_half_signed = (not is_unsigned) and (not invalid_resolver_count) and (not is_parent_signed_subdomain) and dnskey_count > 0 and ds_count == 0
     multi_vantage_validated = (
         (not is_unreachable)
         and (not is_broken)
         and (not invalid_resolver_count)
         and total_resolvers >= 2
         and validated_resolvers == total_resolvers
-        and matched_ds_count >= 1
+        and (matched_ds_count >= 1 or is_parent_signed_subdomain)
     )
 
     authoritative_signing = {
@@ -444,7 +456,7 @@ def evaluate_dns_trust_score(params: dict[str, Any], *, now_ms: float | None = N
 
     level = 5 if meets_l5 else (4 if meets_l4 else (3 if meets_l3 else (2 if meets_l2 else (1 if meets_l1 else 0))))
 
-    if is_unreachable or invalid_resolver_count:
+    if is_unreachable or invalid_resolver_count or is_parent_signed_subdomain:
         classification = "INDETERMINATE"
     elif is_broken:
         classification = "SIGNED_BROKEN"

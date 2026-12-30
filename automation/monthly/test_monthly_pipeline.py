@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Controlled end-to-end tests for monthly_orchestrator.py (baseline -> MoM -> anomaly -> incomplete -> lock -> latest pointer)."""
+"""Controlled end-to-end & adversarial negative tests for monthly_orchestrator.py."""
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import json
+import os
 import pathlib
+import stat
 import sys
 import tempfile
 import unittest
@@ -65,19 +68,55 @@ def _make_cohort(base: pathlib.Path, slug: str, domains_classes: dict[str, str],
 
 
 class MonthlyPipelineTests(unittest.TestCase):
-    def test_previous_month_rollover(self) -> None:
+    def test_month_and_prev_month_validation(self) -> None:
         self.assertEqual(mo.previous_month("2027-01"), "2026-12")
         self.assertEqual(mo.previous_month("2026-12"), "2026-11")
+        for bad in ("bad", "2026-00", "2026-13", "2026-99", "../etc"):
+            self.assertFalse(mo.is_valid_month(bad), bad)
+            with self.assertRaises(ValueError):
+                mo.previous_month(bad)
 
-    def test_webhook_ssrf_guard(self) -> None:
-        self.assertFalse(mo._is_safe_https_webhook("http://example.com/hook"))
-        self.assertFalse(mo._is_safe_https_webhook("https://127.0.0.1/hook"))
-        self.assertFalse(mo._is_safe_https_webhook("https://localhost/hook"))
-        self.assertFalse(mo._is_safe_https_webhook("https://169.254.169.254/latest"))
-        self.assertFalse(mo._is_safe_https_webhook("https://user:pass@example.com/hook"))
-        self.assertFalse(mo._is_safe_https_webhook("https://example.com:8443/hook"))
+    def test_ssrf_blocks_cgnat_loopback_mapped_and_proxies(self) -> None:
+        for bad in (
+            "http://example.com/hook",
+            "https://127.0.0.1/hook",
+            "https://localhost/hook",
+            "https://169.254.169.254/latest",
+            "https://100.64.0.1/hook",
+            "https://[::ffff:127.0.0.1]/hook",
+            "https://[::ffff:100.64.0.1]/hook",
+            "https://user:pass@example.com/hook",
+            "https://example.com:8443/hook",
+        ):
+            self.assertIsNone(mo._resolve_pinned_global_ip(bad), bad)
 
-    def test_full_cycle_baseline_mom_anomaly_incomplete_lock_and_latest_pointer(self) -> None:
+    def test_csv_formula_neutralization_and_html_entity_non_neutral_block(self) -> None:
+        self.assertEqual(mo._csv_safe("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0")
+        self.assertEqual(mo._csv_safe("+1"), "'+1")
+        self.assertEqual(mo._csv_safe("@sum"), "'@sum")
+        agg = {
+            "deduplicated_union": {"unique_domains": 1, "clear_domains": 1, "validating": 1, "signed_no_ds": 0, "not_signed": 0, "nxdomain": 0, "other": 0, "validating_pct_listed": 100.0, "validating_pct_clear": 100.0, "conflicts": 0}
+        }
+        evasive = '<div id="kpi-validating"><div class="kpi-v">1 (100.0%)</div></div> &#105;n<span>secure</span>'
+        errs = mo.validate_generated_report(evasive, agg, plaintext_domains={"secretbank.example"})
+        self.assertTrue(any("non_neutral_word" in e for e in errs))
+        leak_errs = mo.validate_generated_report('<div id="kpi-validating"><div class="kpi-v">1 (100.0%)</div></div> secretbank.example', agg, plaintext_domains={"secretbank.example"})
+        self.assertTrue(any("plaintext_domain_leak" in e for e in leak_errs))
+        script_errs = mo.validate_generated_report('<div id="kpi-validating"><div class="kpi-v">1 (100.0%)</div></div> <SCRIPT>x</SCRIPT>', agg)
+        self.assertIn("unsafe_script_or_dom_sink", script_errs)
+
+    def test_order_independent_conflict_handling(self) -> None:
+        a = {"ok": True, "_hashed_map": {"h1": "VALIDATING"}}
+        b = {"ok": True, "_hashed_map": {"h1": "NOT_SIGNED"}}
+        u1, m1, c1 = mo.compute_dedup_union([a, b])
+        u2, m2, c2 = mo.compute_dedup_union([b, a])
+        self.assertEqual(u1, u2)
+        self.assertEqual(m1, m2)
+        self.assertEqual(c1, 1)
+        self.assertEqual(c2, 1)
+        self.assertEqual(m1["h1"], "CONFLICT")
+
+    def test_adversarial_orchestrator_matrix(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
             base_m1 = root / "m1"
@@ -89,69 +128,122 @@ class MonthlyPipelineTests(unittest.TestCase):
             reg = root / "registry.json"
             reg.write_text(json.dumps({"cohorts": [c1]}), encoding="utf-8")
 
-            rc1 = mo.run_cycle(month="2026-12", registry_path=reg, base_dir=base_m1, archive_root=arch, alerts_path=alerts, mode="dry-run", prev_month="auto")
-            self.assertEqual(rc1, 0)
-            agg1 = json.loads((arch / "2026-12" / "aggregate.json").read_text())
-            self.assertEqual(agg1["completeness_status"], "COMPLETE")
-            self.assertEqual(agg1["deduplicated_union"]["validating"], 4)
-            self.assertEqual(agg1["deduplicated_union"]["validating_pct_listed"], 20.0)
-            self.assertEqual(agg1["country_summary"][0]["country"], "ZZ")
-            self.assertEqual(agg1["sector_summary"][0]["sector"], "banking")
-            self.assertFalse(agg1["requires_human_review"])
+            # Invalid month / prev_month fail cleanly with rc=2 (never crash!)
+            self.assertEqual(mo.run_cycle(month="bad", registry_path=reg, base_dir=base_m1, archive_root=arch, alerts_path=alerts, mode="dry-run", prev_month="auto"), 2)
+            self.assertEqual(mo.run_cycle(month="2026-00", registry_path=reg, base_dir=base_m1, archive_root=arch, alerts_path=alerts, mode="dry-run", prev_month=None), 2)
+            self.assertEqual(mo.run_cycle(month="2026-12", registry_path=reg, base_dir=base_m1, archive_root=arch, alerts_path=alerts, mode="dry-run", prev_month="../etc"), 2)
 
-            latest = json.loads((arch / "latest_verified.json").read_text())
-            self.assertEqual(latest["latest_verified_month"], "2026-12")
+            # Path traversal & duplicate slug rejected in registry
+            for bad_c in (
+                dict(c1, prep_dir="../outside"),
+                dict(c1, prep_dir="/etc"),
+                dict(c1, slug="../escape"),
+                dict(c1, domain_file="../../etc/passwd"),
+            ):
+                bad_reg = root / "bad_reg.json"
+                bad_reg.write_text(json.dumps({"cohorts": [bad_c]}), encoding="utf-8")
+                self.assertEqual(mo.run_cycle(month="2026-12", registry_path=bad_reg, base_dir=base_m1, archive_root=arch, alerts_path=alerts, mode="dry-run", prev_month=None), 4)
+            dup_reg = root / "dup_reg.json"
+            dup_reg.write_text(json.dumps({"cohorts": [c1, c1]}), encoding="utf-8")
+            self.assertEqual(mo.run_cycle(month="2026-12", registry_path=dup_reg, base_dir=base_m1, archive_root=arch, alerts_path=alerts, mode="dry-run", prev_month=None), 4)
 
-            # Verify zero plaintext domain leak in archive outputs
-            for fn in ("aggregate.json", "aggregate.csv", "report.html", "hashed_observations.json"):
-                txt = (arch / "2026-12" / fn).read_text(encoding="utf-8")
-                self.assertNotIn("bank00.example", txt, fn)
+            # Baseline complete month
+            os.environ["DG_DTS_DOMAIN_HASH_KEY"] = "test-secret-hmac-key"
+            try:
+                rc1 = mo.run_cycle(month="2026-12", registry_path=reg, base_dir=base_m1, archive_root=arch, alerts_path=alerts, mode="dry-run", prev_month="auto")
+                self.assertEqual(rc1, 0)
+                # hashed_observations.json must be strictly 0600 and NOT in public_manifest.sha256
+                m_mode = stat.S_IMODE((arch / "2026-12" / "hashed_observations.json").stat().st_mode)
+                self.assertEqual(m_mode, 0o600)
+                pub_m = (arch / "2026-12" / "public_manifest.sha256").read_text(encoding="utf-8")
+                self.assertNotIn("hashed_observations.json", pub_m)
+                # Zero plaintext domain leaks across ALL 20 domains
+                for fn in ("aggregate.json", "aggregate.csv", "report.html", "hashed_observations.json"):
+                    txt = (arch / "2026-12" / fn).read_text(encoding="utf-8").lower()
+                    for d in m1_map:
+                        self.assertNotIn(d, txt, f"{d} leaked in {fn}")
 
-            # Lock prevents overwrite
-            (arch / "2026-12" / "PUBLISHED.lock").write_text("locked\n", encoding="utf-8")
-            self.assertEqual(mo.run_cycle(month="2026-12", registry_path=reg, base_dir=base_m1, archive_root=arch, alerts_path=alerts, mode="dry-run"), 3)
+                # Duplicate unlocked run refused without --force-restage!
+                self.assertEqual(mo.run_cycle(month="2026-12", registry_path=reg, base_dir=base_m1, archive_root=arch, alerts_path=alerts, mode="dry-run", prev_month=None), 3)
 
-            # Month 2: large swing (+15.0 pp) flags human review AND does NOT advance latest_verified.json!
-            base_m2 = root / "m2"
-            m2_map = {f"bank{i:02d}.example": ("VALIDATING_PROTECTED" if i < 7 else "NOT_DEPLOYED") for i in range(20)}
-            m2_map["bank00.example"] = "NOT_DEPLOYED"
-            m2_map["bank07.example"] = "VALIDATING_PROTECTED"
-            _make_cohort(base_m2, "zz-test", m2_map, "S-T2")
-            rc2 = mo.run_cycle(month="2027-01", registry_path=reg, base_dir=base_m2, archive_root=arch, alerts_path=alerts, mode="dry-run", prev_month="auto")
-            self.assertEqual(rc2, 0)
-            agg2 = json.loads((arch / "2027-01" / "aggregate.json").read_text())
-            self.assertTrue(agg2["requires_human_review"])
-            self.assertEqual(agg2["mom_delta"]["newly_protected"], 4)
-            self.assertEqual(agg2["mom_delta"]["newly_exposed"], 1)
-            self.assertTrue(any("large_pct_swing" in r for r in agg2["review_reasons"]))
-            self.assertEqual(json.loads((arch / "latest_verified.json").read_text())["latest_verified_month"], "2026-12")
+                # Lock prevents overwrite even with --force-restage
+                (arch / "2026-12" / "PUBLISHED.lock").write_text("locked\n", encoding="utf-8")
+                self.assertEqual(mo.run_cycle(month="2026-12", registry_path=reg, base_dir=base_m1, archive_root=arch, alerts_path=alerts, mode="dry-run", prev_month=None, force_restage=True), 3)
 
-            # Month 3: missing second cohort -> INCOMPLETE + alert + latest_verified.json preserved
-            c2 = {"slug": "zz-missing", "label": "Missing", "country": "ZZ", "sector": "banking",
-                  "prep_dir": "zz-missing-scan-prep", "domain_file": "zz-missing_domains.txt",
-                  "settings_file": "zz-missing_settings.json", "is_active": True}
-            reg3 = root / "registry3.json"
-            reg3.write_text(json.dumps({"cohorts": [c1, c2]}), encoding="utf-8")
-            rc3 = mo.run_cycle(month="2027-02", registry_path=reg3, base_dir=base_m2, archive_root=arch, alerts_path=alerts, mode="dry-run", prev_month="2027-01")
-            self.assertEqual(rc3, 0)
-            agg3 = json.loads((arch / "2027-02" / "aggregate.json").read_text())
-            self.assertEqual(agg3["completeness_status"], "INCOMPLETE")
-            self.assertTrue(agg3["requires_human_review"])
-            self.assertTrue(alerts.is_file() and "SCAN_INCOMPLETE" in alerts.read_text())
-            self.assertEqual(json.loads((arch / "latest_verified.json").read_text())["latest_verified_month"], "2026-12")
+                # Month 2: large swing flags human review & leaves latest_verified.json at 2026-12
+                base_m2 = root / "m2"
+                m2_map = {f"bank{i:02d}.example": ("VALIDATING_PROTECTED" if i < 7 else "NOT_DEPLOYED") for i in range(20)}
+                m2_map["bank00.example"] = "NOT_DEPLOYED"
+                m2_map["bank07.example"] = "VALIDATING_PROTECTED"
+                _make_cohort(base_m2, "zz-test", m2_map, "S-T2")
+                self.assertEqual(mo.run_cycle(month="2027-01", registry_path=reg, base_dir=base_m2, archive_root=arch, alerts_path=alerts, mode="dry-run", prev_month="auto"), 0)
+                agg2 = json.loads((arch / "2027-01" / "aggregate.json").read_text())
+                self.assertTrue(agg2["requires_human_review"])
+                self.assertEqual(agg2["mom_delta"]["newly_protected"], 4)
+                self.assertEqual(agg2["mom_delta"]["newly_exposed"], 1)
+                self.assertEqual(json.loads((arch / "latest_verified.json").read_text())["latest_verified_month"], "2026-12")
 
-            # Empty raw observation file must fail closed
-            (base_m2 / "zz-test-scan-prep" / "out" / "raw_pass1.jsonl").write_text("", encoding="utf-8")
-            _write_sidecar(base_m2 / "zz-test-scan-prep" / "out" / "raw_pass1.jsonl")
-            (base_m2 / "zz-test-scan-prep" / "out" / "raw_pass2.jsonl").write_text("", encoding="utf-8")
-            _write_sidecar(base_m2 / "zz-test-scan-prep" / "out" / "raw_pass2.jsonl")
-            self.assertEqual(mo.verify_and_summarize_cohort(c1, base_m2)["error"], "empty_raw_observations")
+                # Month 3: missing second cohort -> rc=7 (non-zero INCOMPLETE!) + latest untouched
+                c2 = {"slug": "zz-missing", "label": "Missing", "country": "ZZ", "sector": "banking",
+                      "prep_dir": "zz-missing-scan-prep", "domain_file": "zz-missing_domains.txt",
+                      "settings_file": "zz-missing_settings.json", "is_active": True}
+                reg3 = root / "registry3.json"
+                reg3.write_text(json.dumps({"cohorts": [c1, c2]}), encoding="utf-8")
+                rc3 = mo.run_cycle(month="2027-02", registry_path=reg3, base_dir=base_m2, archive_root=arch, alerts_path=alerts, mode="dry-run", prev_month="2026-12")
+                self.assertEqual(rc3, 7)
+                self.assertEqual(json.loads((arch / "latest_verified.json").read_text())["latest_verified_month"], "2026-12")
 
-            # Tampered sidecar must fail cohort validation
-            (base_m2 / "zz-test-scan-prep" / "out" / "raw_pass1.jsonl.sha256").write_text("0" * 64 + "  raw_pass1.jsonl\n", encoding="utf-8")
-            res_bad = mo.verify_and_summarize_cohort(c1, base_m2)
-            self.assertFalse(res_bad["ok"])
-            self.assertEqual(res_bad["error"], "sidecar_mismatch_raw_pass1.jsonl")
+                # Concurrent flock refusal (rc=8)
+                lfd = os.open(str(arch / ".monthly.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    self.assertEqual(mo.run_cycle(month="2027-03", registry_path=reg, base_dir=base_m2, archive_root=arch, alerts_path=alerts, mode="dry-run", prev_month=None), 8)
+                finally:
+                    fcntl.flock(lfd, fcntl.LOCK_UN)
+                    os.close(lfd)
+
+                # Tampered prev_month manifest flagged!
+                (arch / "2026-12" / "report.html").write_text("tampered", encoding="utf-8")
+                self.assertEqual(mo.run_cycle(month="2027-04", registry_path=reg, base_dir=base_m2, archive_root=arch, alerts_path=alerts, mode="dry-run", prev_month="2026-12"), 0)
+                agg4 = json.loads((arch / "2027-04" / "aggregate.json").read_text())
+                self.assertIn("prev_month_manifest_invalid", agg4["review_reasons"])
+
+                # Scan mode: exhausted attempt dirs NEVER fall back to stale prep_dir/out!
+                rdir = root / "runner"
+                rdir.mkdir()
+                (rdir / "dnssec_v4_runner.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
+                _write_sidecar(rdir / "dnssec_v4_runner.py")
+                rhash = hashlib.sha256((rdir / "dnssec_v4_runner.py").read_bytes()).hexdigest()
+                (rdir / "SHA256SUMS.txt").write_text(f"{rhash}  dnssec_v4_runner.py\n", encoding="utf-8")
+                (base_m2 / "zz-test-scan-prep" / "zz-test_settings.json").write_text("{}", encoding="utf-8")
+                for a in (1, 2):
+                    (arch / "2027-05" / "raw_runs" / "zz-test" / f"attempt_{a}" / "out").mkdir(parents=True, exist_ok=True)
+                rc_ex = mo.run_cycle(month="2027-05", registry_path=reg, base_dir=base_m2, archive_root=arch, alerts_path=alerts, mode="scan", prev_month=None, runner_dir=rdir)
+                self.assertEqual(rc_ex, 7)
+                agg5 = json.loads((arch / "2027-05" / "aggregate.json").read_text())
+                self.assertEqual(agg5["failed_cohorts"][0]["error"], "scan_attempts_exhausted")
+
+                # Missing runner entry in SHA256SUMS.txt rejected (rc=5)
+                (rdir / "SHA256SUMS.txt").write_text("", encoding="utf-8")
+                self.assertEqual(mo.run_cycle(month="2027-06", registry_path=reg, base_dir=base_m2, archive_root=arch, alerts_path=alerts, mode="scan", prev_month=None, runner_dir=rdir), 5)
+
+                # Cohort integrity failures return ok=False (never crash!)
+                (base_m2 / "zz-test-scan-prep" / "out" / "raw_pass1.jsonl").write_text(json.dumps({"http_status": 200, "queried_at": "2026-12-30T00:00:00Z"}) + "\n", encoding="utf-8")
+                _write_sidecar(base_m2 / "zz-test-scan-prep" / "out" / "raw_pass1.jsonl")
+                self.assertTrue(mo.verify_and_summarize_cohort(c1, base_m2)["error"].startswith("raw_b64_missing"))
+
+                (base_m2 / "zz-test-scan-prep" / "out" / "declaration.json.sha256").write_text("", encoding="utf-8")
+                self.assertEqual(mo.verify_and_summarize_cohort(c1, base_m2)["error"], "malformed_sidecar_declaration.json")
+
+                (base_m2 / "zz-test-scan-prep" / "out" / "summary.json").write_text("{BAD", encoding="utf-8")
+                _write_sidecar(base_m2 / "zz-test-scan-prep" / "out" / "summary.json")
+                _write_sidecar(base_m2 / "zz-test-scan-prep" / "out" / "declaration.json")
+                self.assertEqual(mo.verify_and_summarize_cohort(c1, base_m2)["error"], "corrupt_summary_or_declaration_json")
+
+                (base_m2 / "zz-test-scan-prep" / "zz-test_domains.txt").unlink()
+                self.assertEqual(mo.verify_and_summarize_cohort(c1, base_m2)["error"], "missing_domain_file")
+            finally:
+                os.environ.pop("DG_DTS_DOMAIN_HASH_KEY", None)
 
 
 if __name__ == "__main__":

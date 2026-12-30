@@ -51,6 +51,14 @@ FIXED_PUBLIC_KEY_BYTES: dict[int, int] = {
     16: 57,
 }
 
+# Fixed raw RRSIG signature wire lengths (RFC 6605 §4 / RFC 8080 §3)
+FIXED_RRSIG_SIGNATURE_BYTES: dict[int, int] = {
+    13: 64,
+    14: 96,
+    15: 64,
+    16: 114,
+}
+
 DS_DIGEST_TYPES: dict[int, dict[str, Any]] = {
     1: {"name": "SHA-1", "hash_alg": "sha1", "status": "deprecated", "hex_len": 40},
     2: {"name": "SHA-256", "hash_alg": "sha256", "status": "recommended", "hex_len": 64},
@@ -61,7 +69,7 @@ DS_DIGEST_TYPES: dict[int, dict[str, Any]] = {
 _LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z", re.ASCII)
 _HEX_RE = re.compile(r"^[0-9A-Fa-f]+\Z", re.ASCII)
 _B64_RE = re.compile(r"^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?\Z", re.ASCII)
-_RRTYPE_RE = re.compile(r"^(?:[A-Z][A-Z0-9]{0,15}|TYPE[0-9]{1,5})\Z", re.ASCII)
+_RRTYPE_RE = re.compile(r"^(?:TYPE([0-9]+)|[A-Z][A-Z0-9]{0,15})\Z", re.ASCII)
 _TS_14_RE = re.compile(r"^[0-9]{14}\Z", re.ASCII)
 _TS_EPOCH_RE = re.compile(r"^[0-9]{1,10}\Z", re.ASCII)
 
@@ -234,6 +242,8 @@ def match_ds_to_dnskeys(domain: str, ds_record: dict[str, Any], dnskeys: list[di
             continue
         if not isinstance(key.get("rdataWire"), (bytes, bytearray)):
             continue
+        if type(key.get("keyTag")) is not int or type(key.get("algorithm")) is not int:
+            continue
         if key.get("keyTag") != ds_record.get("keyTag") or key.get("algorithm") != ds_record.get("algorithm"):
             continue
         computed = compute_ds_digest(domain, key, dt)
@@ -269,14 +279,17 @@ def parse_rrsig_rdata(data: str, now_ms: int) -> dict[str, Any]:
     if len(toks) < 9:
         raise ValueError("malformed RRSIG rdata")
     type_covered = toks[0].upper()
-    if not _RRTYPE_RE.fullmatch(type_covered):
+    rrtype_m = _RRTYPE_RE.fullmatch(type_covered)
+    if not rrtype_m:
         raise ValueError(f"invalid RRSIG typeCovered: {toks[0]!r}")
+    if rrtype_m.group(1) is not None and int(rrtype_m.group(1)) > 65535:
+        raise ValueError(f"invalid RRSIG TYPE code (>65535): {toks[0]!r}")
     if not (_is_ascii_uint(toks[1]) and _is_ascii_uint(toks[2]) and _is_ascii_uint(toks[3]) and _is_ascii_uint(toks[6])):
         raise ValueError("RRSIG algorithm/labels/originalTTL/keyTag must be ASCII unsigned integers")
     alg, labels, orig_ttl, key_tag = int(toks[1]), int(toks[2]), int(toks[3]), int(toks[6])
     if not (0 <= alg <= 255):
         raise ValueError(f"invalid RRSIG algorithm: {alg}")
-    if not (0 <= labels <= 126):
+    if not (0 <= labels <= 127):
         raise ValueError(f"invalid RRSIG labels: {labels}")
     if not (0 <= orig_ttl <= MAX_UINT32):
         raise ValueError(f"invalid RRSIG originalTTL: {orig_ttl}")
@@ -287,7 +300,10 @@ def parse_rrsig_rdata(data: str, now_ms: int) -> dict[str, Any]:
     signer = normalize_domain(toks[7])
     sig_b64 = "".join(toks[8:])
     sig_bytes = _decode_canonical_b64(sig_b64, "RRSIG signature")
-    invalid_window = inc_ms > exp_ms
+    expected_sig_len = FIXED_RRSIG_SIGNATURE_BYTES.get(alg)
+    if expected_sig_len is not None and len(sig_bytes) != expected_sig_len:
+        raise ValueError(f"invalid RRSIG signature length for algorithm {alg}: expected {expected_sig_len}, got {len(sig_bytes)}")
+    invalid_window = inc_ms >= exp_ms
     hours_remaining = round((exp_ms - now_ms) / 3_600_000.0, 1)
     return {
         "typeCovered": type_covered,

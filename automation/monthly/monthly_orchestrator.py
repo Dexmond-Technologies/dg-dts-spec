@@ -5,44 +5,79 @@ DG-DTS (GT-DTS) Automated Monthly Global DNS Trust Report Orchestrator.
 Pipeline:
   SCAN -> VALIDATE -> COMPARE (MoM) -> ANALYSE -> GENERATE REPORT -> STAGE BUNDLE -> VERIFY
 
-Design invariants:
-- Reuses an existing runner script (--runner-dir + SHA256SUMS.txt; ZERO parallel DNS engine).
-- Append-only monthly archive (archive/YYYY-MM/): refuses to overwrite PUBLISHED.lock.
-- Public outputs are strictly TOTALS ONLY (zero entity, domain, or brand-TLD names).
-- Fails closed: incomplete scans, empty raw logs, sidecar mismatches, raw b64 hash mismatches,
-  >= 10 pp swings (N >= 15), > 10% domain churn, or rule-stack changes set
-  requires_human_review=True and prevent advancing latest_verified.json.
+Security & integrity invariants (hardened post-adversarial audit):
+- Reuses an existing runner script (--runner-dir + SHA256SUMS.txt verifying runner entry).
+- Exclusive flock lock prevents concurrent/duplicate monthly runs.
+- Strict allowlist validation of month, prev_month, slug, duplicate slugs, and all paths
+  (no absolute paths, no '..', no symlinks, containment verified via resolve().is_relative_to()).
+- Never falls back to prep_dir/out in scan mode when retry attempts fail or already exist.
+- Fails closed on missing domains_sha256/domain_file, missing raw_body_b64/raw_body_sha256,
+  empty/malformed sidecars, corrupt JSON/base64, non-zero runner exit codes, slot mismatch,
+  unverified prev_month, incomplete runs (returns exit code 7), or validation failures.
+- SSRF-hardened alerting: unwraps IPv4-mapped IPv6, requires ip.is_global, ignores ambient
+  proxies, pins resolved IP on HTTPSConnection (preserving TLS SNI & Host header), no redirects,
+  optional HMAC-SHA256 signing (DG_DTS_ALERT_WEBHOOK_SECRET).
+- Atomic temp+fsync+os.replace writes with 0600 O_NOFOLLOW creation for private files.
+- Keyed HMAC-SHA256 domain hashes (DG_DTS_DOMAIN_HASH_KEY) — never unsalted SHA-256.
+- Deterministic conflict handling ('CONFLICT' regardless of cohort ordering).
+- Separate public_manifest.sha256 (excludes private hashed_observations.json).
 - Pure Python 3 stdlib (zero external dependencies).
 """
 from __future__ import annotations
 
 import argparse
 import base64
+import binascii
 import collections
 import csv
 import datetime
+import fcntl
 import hashlib
+import hmac
 import html
+import http.client
 import io
 import ipaddress
 import json
 import os
 import pathlib
 import re
+import secrets
 import socket
+import ssl
 import subprocess
+import sys
+import tempfile
 import urllib.parse
-import urllib.request
 from typing import Any
 
 METHODOLOGY_VERSION = "rule-v4"
-SCHEMA_VERSION = "monthly-1.1"
+SCHEMA_VERSION = "monthly-1.2"
 ANOMALY_PCT_SWING_PP = 10.0
 ANOMALY_MIN_N = 15
 ANOMALY_CHURN_RATIO = 0.10
+ANOMALY_ADD_RATIO = 0.25
 ANOMALY_MAX_DIFFERS = 5
+RUNNER_TIMEOUT_SECONDS = 3600
+MAX_WEBHOOK_RESPONSE_BYTES = 4096
 
-NON_NEUTRAL_WORDS = ("insecure", "unsafe", "untrustworthy", "at risk", "vulnerable")
+_MONTH_RE = re.compile(r"^[0-9]{4}-(?:0[1-9]|1[0-2])\Z", re.ASCII)
+_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}\Z", re.ASCII)
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}\Z", re.ASCII)
+_TAG_RE = re.compile(r"<[^>]+>")
+_ZW_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
+_UNSAFE_HTML_RE = re.compile(r"(?:\.innerhtml|\.outerhtml|document\.write\s*\(|<script\b|<iframe\b|javascript:|\bon[a-z]+\s*=)", re.IGNORECASE)
+
+NON_NEUTRAL_PATTERNS = (
+    r"\binsecure\b",
+    r"\bunsafe\b",
+    r"\buntrustworthy\b",
+    r"\bat[\s-]+risk\b",
+    r"\bvulnerab(?:le|ility|ilities)\b",
+    r"\bweak(?:ness|nesses)?\b",
+    r"\bdangerous\b",
+    r"\bexposed\b",
+)
 
 
 def utc_now_iso() -> str:
@@ -53,7 +88,13 @@ def utc_current_month() -> str:
     return datetime.datetime.now(tz=datetime.timezone.utc).strftime("%Y-%m")
 
 
+def is_valid_month(ym: str) -> bool:
+    return isinstance(ym, str) and bool(_MONTH_RE.fullmatch(ym))
+
+
 def previous_month(ym: str) -> str:
+    if not is_valid_month(ym):
+        raise ValueError(f"invalid month YYYY-MM: {ym!r}")
     y, m = int(ym[0:4]), int(ym[5:7])
     if m == 1:
         return f"{y - 1:04d}-12"
@@ -68,6 +109,69 @@ def sha256_file(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
+def _atomic_write_bytes(path: pathlib.Path, data: bytes, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise ValueError(f"refusing to write through symlink: {path}")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        os.fchmod(fd, mode)
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_path, path)
+        dir_fd = os.open(str(path.parent), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except Exception:
+        if fd >= 0:
+            os.close(fd)
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_text(path: pathlib.Path, text: str, mode: int = 0o644) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"), mode=mode)
+
+
+def _safe_child_path(root: pathlib.Path, rel_str: Any, label: str, *, must_exist: bool = False) -> pathlib.Path:
+    if not isinstance(rel_str, str) or not rel_str or "\x00" in rel_str:
+        raise ValueError(f"invalid {label}")
+    rel = pathlib.PurePosixPath(rel_str)
+    if rel.is_absolute() or ".." in rel.parts or "\\" in rel_str:
+        raise ValueError(f"unsafe {label}: {rel_str!r}")
+    root_resolved = root.resolve()
+    cur = root
+    for part in rel.parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"symlink rejected in {label}: {rel_str!r}")
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(root_resolved):
+        raise ValueError(f"path escapes root in {label}: {rel_str!r}")
+    if must_exist and not resolved.exists():
+        raise ValueError(f"missing {label}: {rel_str!r}")
+    return resolved
+
+
+def _csv_safe(val: Any) -> str:
+    s = str(val)
+    if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + s
+    return s
+
+
 def norm_class(raw: str) -> str:
     if raw.startswith("VALIDATING_"):
         return "VALIDATING"
@@ -80,41 +184,84 @@ def norm_class(raw: str) -> str:
     return "OTHER"
 
 
-def _is_safe_https_webhook(url: str) -> bool:
+def _resolve_pinned_global_ip(url: str) -> tuple[str, int, str, str] | None:
+    """Validate HTTPS port-443 webhook URL and return (host, port, path_and_query, pinned_ip) or None."""
     try:
         parsed = urllib.parse.urlparse(url)
     except ValueError:
-        return False
+        return None
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
-        return False
+        return None
     if parsed.port not in (None, 443):
-        return False
+        return None
     host = parsed.hostname.lower().rstrip(".")
-    if host in ("localhost",) or host.endswith((".local", ".internal", ".arpa")):
-        return False
+    if host in ("localhost",) or host.endswith((".local", ".internal", ".arpa", ".test", ".example")):
+        return None
+    # Reject bare IP unless strictly global
     try:
         infos = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
     except OSError:
-        return False
-    if not infos:
-        return False
-    for info in infos:
-        try:
-            ip = ipaddress.ip_address(info[4][0])
-        except ValueError:
-            return False
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved or ip.is_unspecified:
-            return False
-    return True
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
         return None
+    if not infos:
+        return None
+    pinned_ip: str | None = None
+    for info in infos:
+        raw_ip = info[4][0]
+        try:
+            ip = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            return None
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if not ip.is_global:
+            return None
+        if pinned_ip is None:
+            pinned_ip = raw_ip
+    if pinned_ip is None:
+        return None
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    return host, 443, path, pinned_ip
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """Connects directly to validated IP while preserving TLS SNI & hostname verification."""
+
+    def __init__(self, hostname: str, pinned_ip: str, port: int = 443, timeout: float = 8.0) -> None:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = True
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        super().__init__(hostname, port=port, timeout=timeout, context=ctx)
+        self._pinned_ip = pinned_ip
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout, self.source_address)
+        try:
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+        except Exception:
+            raw_sock.close()
+            raise
+
+
+def _append_jsonl_0600(path: pathlib.Path, obj: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = (json.dumps(obj, sort_keys=True) + "\n").encode("utf-8")
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(line)
+        written = 0
+        while written < len(view):
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                raise OSError("short write")
+            written += n
+    finally:
+        os.close(fd)
 
 
 def emit_alert(alerts_path: pathlib.Path, code: str, month: str, message: str, details: dict[str, Any] | None = None) -> None:
-    alerts_path.parent.mkdir(parents=True, exist_ok=True)
     rec = {
         "ts_utc": utc_now_iso(),
         "code": code,
@@ -122,27 +269,62 @@ def emit_alert(alerts_path: pathlib.Path, code: str, month: str, message: str, d
         "message": message,
         "details": details or {},
     }
-    line = json.dumps(rec, sort_keys=True) + "\n"
-    fd = os.open(str(alerts_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-    try:
-        os.write(fd, line.encode("utf-8"))
-    finally:
-        os.close(fd)
+    _append_jsonl_0600(alerts_path, rec)
     hook = os.environ.get("DG_DTS_ALERT_WEBHOOK_URL", "").strip()
-    if hook and _is_safe_https_webhook(hook):
-        try:
-            opener = urllib.request.build_opener(_NoRedirect())
-            req = urllib.request.Request(
-                hook,
-                data=line.encode("utf-8"),
-                method="POST",
-                headers={"Content-Type": "application/json", "User-Agent": "DG-DTS-Monthly/1.1"},
-            )
-            with opener.open(req, timeout=8):
-                pass
-        except Exception:
-            # Never block archiving on alert-delivery failure
-            pass
+    if not hook:
+        return
+    target = _resolve_pinned_global_ip(hook)
+    if target is None:
+        _append_jsonl_0600(alerts_path, {"ts_utc": utc_now_iso(), "code": "ALERT_WEBHOOK_REJECTED", "month": month, "message": "Webhook URL failed SSRF policy"})
+        return
+    host, port, path, pinned_ip = target
+    body = (json.dumps(rec, sort_keys=True) + "\n").encode("utf-8")
+    ts = str(int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp()))
+    headers = {
+        "Host": host,
+        "Content-Type": "application/json",
+        "User-Agent": "DG-DTS-Monthly/1.2",
+        "X-DG-DTS-Timestamp": ts,
+    }
+    secret = os.environ.get("DG_DTS_ALERT_WEBHOOK_SECRET", "").strip()
+    if secret:
+        sig = hmac.new(secret.encode("utf-8"), f"{ts}.".encode("utf-8") + body, hashlib.sha256).hexdigest()
+        headers["X-DG-DTS-Signature-256"] = f"sha256={sig}"
+    conn = _PinnedHTTPSConnection(host, pinned_ip, port=port, timeout=8.0)
+    try:
+        conn.request("POST", path, body=body, headers=headers)
+        resp = conn.getresponse()
+        resp.read(MAX_WEBHOOK_RESPONSE_BYTES)
+        if not (200 <= resp.status < 300):
+            _append_jsonl_0600(alerts_path, {"ts_utc": utc_now_iso(), "code": "ALERT_WEBHOOK_HTTP_ERROR", "month": month, "message": f"HTTP {resp.status}"})
+    except Exception as exc:
+        _append_jsonl_0600(alerts_path, {"ts_utc": utc_now_iso(), "code": "ALERT_WEBHOOK_FAILED", "month": month, "message": type(exc).__name__})
+    finally:
+        conn.close()
+
+
+def _parse_sidecar_hash(sidecar_path: pathlib.Path, expected_filename: str) -> str | None:
+    try:
+        raw = sidecar_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    lines = [ln for ln in raw.splitlines() if ln.strip()]
+    if len(lines) != 1:
+        return None
+    parts = lines[0].split(None, 1)
+    if not parts or not _HEX64_RE.fullmatch(parts[0].lower()):
+        return None
+    if len(parts) == 2:
+        fn = parts[1].lstrip("*").strip()
+        if pathlib.PurePosixPath(fn).name != expected_filename:
+            return None
+    return parts[0].lower()
+
+
+def _domain_hmac(domain: str, hash_key: bytes) -> str:
+    return hmac.new(hash_key, domain.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def _group_breakdown(cohorts: list[dict[str, Any]], key: str) -> list[dict[str, Any]]:
@@ -150,15 +332,8 @@ def _group_breakdown(cohorts: list[dict[str, Any]], key: str) -> list[dict[str, 
     for c in cohorts:
         k = str(c.get(key) or "UNKNOWN")
         b = buckets.setdefault(k, {
-            key: k,
-            "cohorts": 0,
-            "listed": 0,
-            "clear": 0,
-            "validating": 0,
-            "signed_no_ds": 0,
-            "not_signed": 0,
-            "nxdomain": 0,
-            "other": 0,
+            key: k, "cohorts": 0, "listed": 0, "clear": 0,
+            "validating": 0, "signed_no_ds": 0, "not_signed": 0, "nxdomain": 0, "other": 0,
         })
         b["cohorts"] += 1
         for field in ("listed", "clear", "validating", "signed_no_ds", "not_signed", "nxdomain", "other"):
@@ -171,12 +346,51 @@ def _group_breakdown(cohorts: list[dict[str, Any]], key: str) -> list[dict[str, 
     return sorted(out, key=lambda x: (-x["validating_pct_listed"], -x["listed"], x[key]))
 
 
-def verify_and_summarize_cohort(entry: dict[str, Any], base_dir: pathlib.Path, out_override: pathlib.Path | None = None) -> dict[str, Any]:
-    """Verify sidecars + raw DoH base64 SHA-256 and compute totals-only metrics (never emits domains)."""
-    slug = entry["slug"]
-    prep_dir = base_dir / entry["prep_dir"]
-    out_dir = out_override if out_override is not None else (prep_dir / "out")
-    dom_path = prep_dir / entry["domain_file"]
+def _validate_registry_entries(active: list[dict[str, Any]], base_dir: pathlib.Path) -> tuple[bool, str | None]:
+    seen_slugs: set[str] = set()
+    for c in active:
+        slug = c.get("slug")
+        if not isinstance(slug, str) or not _SLUG_RE.fullmatch(slug):
+            return False, f"invalid_slug:{slug!r}"
+        if slug in seen_slugs:
+            return False, f"duplicate_slug:{slug}"
+        seen_slugs.add(slug)
+        try:
+            prep_dir = _safe_child_path(base_dir, c.get("prep_dir"), f"prep_dir:{slug}")
+            _safe_child_path(prep_dir, c.get("domain_file"), f"domain_file:{slug}")
+            if c.get("settings_file") is not None:
+                _safe_child_path(prep_dir, c.get("settings_file"), f"settings_file:{slug}")
+        except ValueError as exc:
+            return False, str(exc)
+    return True, None
+
+
+def verify_and_summarize_cohort(
+    entry: dict[str, Any],
+    base_dir: pathlib.Path,
+    out_override: pathlib.Path | None = None,
+    *,
+    hash_key: bytes | None = None,
+    expected_slot: str | None = None,
+    require_month: str | None = None,
+) -> dict[str, Any]:
+    """Verify sidecars + raw DoH base64 SHA-256 + domains_sha256 and emit totals-only metrics."""
+    slug = entry.get("slug", "")
+    if not isinstance(slug, str) or not _SLUG_RE.fullmatch(slug):
+        return {"slug": str(slug), "ok": False, "error": "invalid_slug"}
+    try:
+        prep_dir = _safe_child_path(base_dir, entry.get("prep_dir"), "prep_dir")
+        dom_path = _safe_child_path(prep_dir, entry.get("domain_file"), "domain_file")
+        out_dir = out_override if out_override is not None else _safe_child_path(prep_dir, "out", "out_dir")
+    except ValueError as exc:
+        return {"slug": slug, "ok": False, "error": f"unsafe_path:{exc}"}
+
+    if hash_key is None:
+        hash_key = secrets.token_bytes(32)
+
+    if not dom_path.is_file():
+        return {"slug": slug, "ok": False, "error": "missing_domain_file"}
+
     summary_path = out_dir / "summary.json"
     if not summary_path.is_file():
         return {"slug": slug, "ok": False, "error": "missing_summary_json"}
@@ -185,61 +399,97 @@ def verify_and_summarize_cohort(entry: dict[str, Any], base_dir: pathlib.Path, o
     for fn in ("declaration.json", "raw_pass1.jsonl", "raw_pass2.jsonl", "summary.json"):
         fp = out_dir / fn
         sfp = out_dir / f"{fn}.sha256"
-        if not fp.is_file() or not sfp.is_file():
+        if not fp.is_file() or fp.is_symlink() or not sfp.is_file() or sfp.is_symlink():
             return {"slug": slug, "ok": False, "error": f"missing_{fn}_or_sidecar"}
-        exp = sfp.read_text(encoding="utf-8").strip().split()[0]
+        exp = _parse_sidecar_hash(sfp, fn)
+        if exp is None:
+            return {"slug": slug, "ok": False, "error": f"malformed_sidecar_{fn}"}
         if sha256_file(fp) != exp:
             return {"slug": slug, "ok": False, "error": f"sidecar_mismatch_{fn}"}
         sc_ok += 1
 
-    if list(out_dir.parent.rglob("__pycache__")):
+    # Scope __pycache__ check strictly to out_dir itself
+    if any(out_dir.rglob("__pycache__")):
         return {"slug": slug, "ok": False, "error": "pycache_present"}
 
-    s = json.loads(summary_path.read_text(encoding="utf-8"))
-    if dom_path.is_file() and sha256_file(dom_path) != s.get("domains_sha256"):
+    try:
+        decl = json.loads((out_dir / "declaration.json").read_text(encoding="utf-8"))
+        s = json.loads(summary_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return {"slug": slug, "ok": False, "error": "corrupt_summary_or_declaration_json"}
+    if not isinstance(s, dict) or not isinstance(decl, dict):
+        return {"slug": slug, "ok": False, "error": "invalid_summary_or_declaration_type"}
+
+    if expected_slot is not None:
+        if decl.get("slot") != expected_slot or s.get("slot") != expected_slot:
+            return {"slug": slug, "ok": False, "error": "slot_mismatch"}
+
+    if not s.get("domains_sha256") or sha256_file(dom_path) != s.get("domains_sha256"):
         return {"slug": slug, "ok": False, "error": "domains_sha256_mismatch"}
 
-    http_total = http_200 = b64_ok = b64_bad = 0
+    http_total = http_200 = b64_ok = b64_bad = b64_missing = 0
     ts_min: str | None = None
     ts_max: str | None = None
     for raw_fn in ("raw_pass1.jsonl", "raw_pass2.jsonl"):
-        with (out_dir / raw_fn).open("r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                row = json.loads(line)
-                http_total += 1
-                if row.get("http_status") == 200:
-                    http_200 += 1
-                rb = row.get("raw_body_b64")
-                rs = row.get("raw_body_sha256")
-                if rb is not None and rs is not None:
-                    if hashlib.sha256(base64.b64decode(rb)).hexdigest() == rs:
-                        b64_ok += 1
-                    else:
-                        b64_bad += 1
-                qa = row.get("queried_at")
-                if isinstance(qa, str) and qa:
-                    ts_min = qa if ts_min is None else min(ts_min, qa)
-                    ts_max = qa if ts_max is None else max(ts_max, qa)
+        try:
+            with (out_dir / raw_fn).open("r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    row = json.loads(line)
+                    if not isinstance(row, dict):
+                        return {"slug": slug, "ok": False, "error": f"invalid_row_{raw_fn}"}
+                    http_total += 1
+                    st = row.get("http_status")
+                    rb = row.get("raw_body_b64")
+                    rs = row.get("raw_body_sha256")
+                    if st == 200:
+                        http_200 += 1
+                        if not isinstance(rb, str) or not isinstance(rs, str) or not _HEX64_RE.fullmatch(rs.lower()):
+                            b64_missing += 1
+                            continue
+                    if isinstance(rb, str) and isinstance(rs, str):
+                        try:
+                            raw_bytes = base64.b64decode(rb, validate=True)
+                        except (binascii.Error, ValueError):
+                            b64_bad += 1
+                            continue
+                        if hashlib.sha256(raw_bytes).hexdigest() == rs.lower():
+                            b64_ok += 1
+                        else:
+                            b64_bad += 1
+                    qa = row.get("queried_at")
+                    if isinstance(qa, str) and qa:
+                        if require_month and not qa.startswith(require_month):
+                            return {"slug": slug, "ok": False, "error": "observation_month_mismatch"}
+                        ts_min = qa if ts_min is None else min(ts_min, qa)
+                        ts_max = qa if ts_max is None else max(ts_max, qa)
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            return {"slug": slug, "ok": False, "error": f"corrupt_{raw_fn}"}
+
     if http_total == 0:
         return {"slug": slug, "ok": False, "error": "empty_raw_observations"}
     if b64_bad > 0:
         return {"slug": slug, "ok": False, "error": f"raw_b64_bad_{b64_bad}"}
+    if b64_missing > 0 or b64_ok < http_200:
+        return {"slug": slug, "ok": False, "error": f"raw_b64_missing_{b64_missing}"}
 
-    per_domain = s.get("per_domain") or {}
-    if not per_domain:
+    per_domain = s.get("per_domain")
+    if not isinstance(per_domain, dict) or not per_domain:
         return {"slug": slug, "ok": False, "error": "empty_per_domain"}
 
     counts: collections.Counter[str] = collections.Counter()
     private_class_map: dict[str, str] = {}
+    plaintext_domains: set[str] = set()
     for d_raw, info in per_domain.items():
+        if not isinstance(d_raw, str) or not isinstance(info, dict):
+            return {"slug": slug, "ok": False, "error": "invalid_per_domain_entry"}
         d = d_raw.rstrip(".").lower()
+        plaintext_domains.add(d)
         nc = norm_class(str(info.get("class") or "OTHER"))
         counts[nc] += 1
-        d_hash = hashlib.sha256(d.encode("utf-8")).hexdigest()
-        private_class_map[d_hash] = nc
+        private_class_map[_domain_hmac(d, hash_key)] = nc
 
     listed = len(per_domain)
     val = counts["VALIDATING"]
@@ -253,13 +503,13 @@ def verify_and_summarize_cohort(entry: dict[str, Any], base_dir: pathlib.Path, o
 
     return {
         "slug": slug,
-        "label": entry["label"],
-        "country": entry.get("country", "MULTI"),
-        "sector": entry.get("sector", "banking"),
-        "source_register": entry.get("source_register", ""),
+        "label": str(entry.get("label", slug)),
+        "country": str(entry.get("country", "MULTI")),
+        "sector": str(entry.get("sector", "banking")),
+        "source_register": str(entry.get("source_register", "")),
         "slot": s.get("slot"),
         "ok": True,
-        "rule_stack": s.get("rule_stack", ""),
+        "rule_stack": str(s.get("rule_stack", "")),
         "sidecars_ok": sc_ok,
         "passes_differ_count": int(s.get("passes_differ_count") or 0),
         "http_200": http_200,
@@ -280,28 +530,31 @@ def verify_and_summarize_cohort(entry: dict[str, Any], base_dir: pathlib.Path, o
         "validating_pct_listed": pct_listed,
         "validating_pct_clear": pct_clear,
         "_hashed_map": private_class_map,
+        "_plaintext_domains": plaintext_domains,
     }
 
 
 def compute_dedup_union(cohorts: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, str], int]:
-    """Deduplicate domains strictly by SHA-256 hash (zero plaintext domains persisted)."""
+    """Order-independent domain deduplication via keyed HMAC hashes (conflicts -> 'CONFLICT')."""
     union: dict[str, str] = {}
-    conflicts = 0
+    conflict_keys: set[str] = set()
     for c in cohorts:
         if not c.get("ok"):
             continue
         for dh, nc in c["_hashed_map"].items():
             if dh in union and union[dh] != nc:
-                conflicts += 1
-            else:
+                conflict_keys.add(dh)
+                union[dh] = "CONFLICT"
+            elif dh not in union:
                 union[dh] = nc
+    conflicts = len(conflict_keys)
     cnt = collections.Counter(union.values())
     n = len(union)
     val = cnt["VALIDATING"]
     snds = cnt["SIGNED_NO_DS"]
     nd = cnt["NOT_SIGNED"]
     nx = cnt["NXDOMAIN"]
-    oth = cnt["OTHER"]
+    oth = cnt["OTHER"] + cnt["CONFLICT"]
     clear = val + snds + nd
     summary = {
         "unique_domains": n,
@@ -324,7 +577,6 @@ def compute_mom_delta(
     curr_cohorts: list[dict[str, Any]],
     prev_cohorts_by_slug: dict[str, dict[str, Any]],
 ) -> tuple[dict[str, Any], list[str]]:
-    """Calculate month-on-month movements and anomaly review flags (zero domain names)."""
     flags: list[str] = []
     common = set(curr_union) & set(prev_union)
     added = len(set(curr_union) - set(prev_union))
@@ -336,6 +588,12 @@ def compute_mom_delta(
 
     if prev_union and removed > len(prev_union) * ANOMALY_CHURN_RATIO:
         flags.append(f"domain_removal_ratio_exceeded:{removed}/{len(prev_union)}")
+    if prev_union and added > len(prev_union) * ANOMALY_ADD_RATIO:
+        flags.append(f"domain_addition_ratio_exceeded:{added}/{len(prev_union)}")
+
+    curr_slugs = {c["slug"] for c in curr_cohorts if c.get("ok")}
+    for old_slug in sorted(set(prev_cohorts_by_slug) - curr_slugs):
+        flags.append(f"dropped_prev_cohort:{old_slug}")
 
     cohort_deltas = []
     for c in curr_cohorts:
@@ -362,7 +620,7 @@ def compute_mom_delta(
     prev_pct = round((prev_val / len(prev_union)) * 100.0, 1) if prev_union else 0.0
     curr_pct = round((curr_val / len(curr_union)) * 100.0, 1) if curr_union else 0.0
 
-    delta = {
+    return {
         "common_domains": len(common),
         "added_domains": added,
         "removed_domains": removed,
@@ -374,12 +632,10 @@ def compute_mom_delta(
         "curr_validating_pct_listed": curr_pct,
         "delta_validating_pp": round(curr_pct - prev_pct, 1),
         "cohort_deltas": cohort_deltas,
-    }
-    return delta, flags
+    }, flags
 
 
 def render_report_html(agg: dict[str, Any]) -> str:
-    """Render deterministic, neutral, totals-only monthly HTML report (inline SVG, zero JS/DOM XSS)."""
     u = agg["deduplicated_union"]
     month = html.escape(agg["month"])
     gen = html.escape(agg["generated_utc"])
@@ -406,7 +662,7 @@ def render_report_html(agg: dict[str, Any]) -> str:
             "</tr>"
         )
 
-    mom_html = "<p>Baseline monthly snapshot — no prior published month for month-on-month comparison.</p>"
+    mom_html = "<p>Baseline monthly snapshot — no prior verified month for month-on-month comparison.</p>"
     if agg.get("mom_delta"):
         m = agg["mom_delta"]
         mom_html = (
@@ -453,7 +709,7 @@ def render_report_html(agg: dict[str, Any]) -> str:
     <div class="kpis">
       <div class="kpi"><div class="kpi-v">{len(agg['cohorts'])}</div><div class="kpi-l">Verified cohorts ({agg['completeness_status']})</div></div>
       <div class="kpi"><div class="kpi-v">{u['unique_domains']}</div><div class="kpi-l">Unique domains ({u['conflicts']} conflicts)</div></div>
-      <div class="kpi"><div class="kpi-v">{u['validating']} ({u['validating_pct_listed']:.1f}%)</div><div class="kpi-l">Validating ({u['validating_pct_clear']:.1f}% of {u['clear_domains']} clear)</div></div>
+      <div class="kpi" id="kpi-validating"><div class="kpi-v">{u['validating']} ({u['validating_pct_listed']:.1f}%)</div><div class="kpi-l">Validating ({u['validating_pct_clear']:.1f}% of {u['clear_domains']} clear)</div></div>
       <div class="kpi"><div class="kpi-v">{u['signed_no_ds']} ({round((u['signed_no_ds']/n_tot)*100.0,1):.1f}%)</div><div class="kpi-l">Signed without parent DS</div></div>
     </div>
     <div class="chart">
@@ -482,21 +738,90 @@ def render_report_html(agg: dict[str, Any]) -> str:
 """
 
 
-def validate_generated_report(report_html: str, agg: dict[str, Any]) -> list[str]:
+def _normalize_for_word_scan(text: str) -> str:
+    unesc = html.unescape(text)
+    return _ZW_RE.sub("", _TAG_RE.sub(" ", unesc)).lower() + " " + _ZW_RE.sub("", _TAG_RE.sub("", unesc)).lower()
+
+
+def validate_generated_report(
+    report_html: str,
+    agg: dict[str, Any],
+    *,
+    agg_json_text: str = "",
+    csv_text: str = "",
+    plaintext_domains: set[str] | None = None,
+) -> list[str]:
     errs: list[str] = []
-    lower = report_html.lower()
-    for word in NON_NEUTRAL_WORDS:
-        if re.search(r"\b" + re.escape(word) + r"\b", lower):
-            errs.append(f"non_neutral_word:{word}")
-    if any(bad in report_html for bad in (".innerHTML", ".outerHTML", "document.write(", "<script")):
+    if _UNSAFE_HTML_RE.search(report_html):
         errs.append("unsafe_script_or_dom_sink")
+    for surface, raw in (("html", report_html), ("json", agg_json_text), ("csv", csv_text)):
+        if not raw:
+            continue
+        cleaned = _normalize_for_word_scan(raw) if surface == "html" else _ZW_RE.sub("", raw).lower()
+        for pat in NON_NEUTRAL_PATTERNS:
+            if re.search(pat, cleaned):
+                errs.append(f"non_neutral_word:{surface}:{pat}")
+        if plaintext_domains:
+            for d in plaintext_domains:
+                if d and d in raw.lower():
+                    errs.append(f"plaintext_domain_leak:{surface}")
+                    break
     u = agg["deduplicated_union"]
     recalc = round((u["validating"] / u["unique_domains"]) * 100.0, 1) if u["unique_domains"] else 0.0
     if recalc != u["validating_pct_listed"]:
         errs.append(f"pct_mismatch:{recalc}!={u['validating_pct_listed']}")
-    if f"{recalc:.1f}%" not in report_html:
-        errs.append("report_missing_headline_pct")
+    if u["clear_domains"] != (u["validating"] + u["signed_no_ds"] + u["not_signed"]):
+        errs.append("clear_sum_mismatch")
+    kpi_m = re.search(r'id="kpi-validating">[^<]*<div class="kpi-v">[^<]*\(([0-9.]+)%\)', report_html)
+    if not kpi_m or kpi_m.group(1) != f"{recalc:.1f}":
+        errs.append("report_missing_or_mismatched_kpi_pct")
     return errs
+
+
+def _verify_runner_dir(runner_dir: pathlib.Path) -> tuple[bool, str | None]:
+    sums = runner_dir / "SHA256SUMS.txt"
+    runner_script = runner_dir / "dnssec_v4_runner.py"
+    if not sums.is_file() or sums.is_symlink() or not runner_script.is_file() or runner_script.is_symlink():
+        return False, "runner_or_sums_missing"
+    expected_map: dict[str, str] = {}
+    for line in sums.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not _HEX64_RE.fullmatch(parts[0].lower()):
+            return False, "malformed_sha256sums"
+        rel = parts[1].lstrip("*").strip()
+        try:
+            fp = _safe_child_path(runner_dir, rel, "sha256sums_entry", must_exist=True)
+        except ValueError:
+            return False, f"unsafe_sha256sums_entry:{rel}"
+        expected_map[rel] = parts[0].lower()
+        if sha256_file(fp) != parts[0].lower():
+            return False, f"runner_checksum_mismatch:{rel}"
+    if "dnssec_v4_runner.py" not in expected_map and "./dnssec_v4_runner.py" not in expected_map:
+        return False, "runner_entry_missing_from_sha256sums"
+    return True, None
+
+
+def _verify_prev_month_manifest(pm_dir: pathlib.Path) -> bool:
+    pub_m = pm_dir / "public_manifest.sha256"
+    if not pub_m.is_file() or pub_m.is_symlink():
+        return False
+    for line in pub_m.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not _HEX64_RE.fullmatch(parts[0].lower()):
+            return False
+        try:
+            fp = _safe_child_path(pm_dir, parts[1].lstrip("*").strip(), "prev_manifest_entry", must_exist=True)
+        except ValueError:
+            return False
+        if sha256_file(fp) != parts[0].lower():
+            return False
+    return True
 
 
 def run_cycle(
@@ -509,190 +834,272 @@ def run_cycle(
     mode: str,
     prev_month: str | None = None,
     runner_dir: pathlib.Path | None = None,
+    force_restage: bool = False,
 ) -> int:
     if month == "auto":
         month = utc_current_month()
+    if not is_valid_month(month):
+        emit_alert(alerts_path, "INVALID_MONTH", str(month), "Month must be valid YYYY-MM (01-12)")
+        return 2
     if prev_month == "auto":
         prev_month = previous_month(month)
-    if not re.fullmatch(r"\d{4}-\d{2}", month):
-        emit_alert(alerts_path, "INVALID_MONTH", month, "Month must be YYYY-MM")
+    if prev_month is not None and not is_valid_month(prev_month):
+        emit_alert(alerts_path, "INVALID_PREV_MONTH", month, "prev_month must be valid YYYY-MM (01-12)")
         return 2
 
-    month_dir = archive_root / month
-    if (month_dir / "PUBLISHED.lock").is_file():
-        emit_alert(alerts_path, "OVERWRITE_REFUSED", month, "Refusing to overwrite published archive month")
-        return 3
+    archive_root.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(str(archive_root / ".monthly.lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            emit_alert(alerts_path, "CONCURRENT_RUN_REFUSED", month, "Another monthly orchestrator instance holds the lock")
+            return 8
 
-    registry = json.loads(registry_path.read_text(encoding="utf-8"))
-    active = [c for c in registry["cohorts"] if c.get("is_active", True)]
-    if not active:
-        emit_alert(alerts_path, "EMPTY_REGISTRY", month, "No active cohorts in registry")
-        return 4
+        month_dir = _safe_child_path(archive_root, month, "month_dir")
+        if (month_dir / "PUBLISHED.lock").is_file():
+            emit_alert(alerts_path, "OVERWRITE_REFUSED", month, "Refusing to overwrite locked archive month")
+            return 3
+        if (month_dir / "aggregate.json").is_file() and not force_restage:
+            emit_alert(alerts_path, "DUPLICATE_RUN_REFUSED", month, "Archive month already staged; pass --force-restage to rebuild unlocked month")
+            return 3
 
-    scan_start_utc = utc_now_iso()
-    out_overrides: dict[str, pathlib.Path] = {}
-    if mode == "scan":
-        if runner_dir is None:
-            emit_alert(alerts_path, "RUNNER_MISSING", month, "--runner-dir is required in scan mode")
-            return 5
-        sums = runner_dir / "SHA256SUMS.txt"
-        runner_script = runner_dir / "dnssec_v4_runner.py"
-        if not sums.is_file() or not runner_script.is_file():
-            emit_alert(alerts_path, "RUNNER_MISSING", month, "runner script or SHA256SUMS.txt missing")
-            return 5
-        if subprocess.run(["sha256sum", "-c", "--quiet", "SHA256SUMS.txt"], cwd=str(runner_dir)).returncode != 0:
-            emit_alert(alerts_path, "RUNNER_CHECKSUM_FAIL", month, "Runner package integrity check failed")
-            return 5
-        run_out_root = month_dir / "raw_runs"
-        run_out_root.mkdir(parents=True, exist_ok=True)
-        for idx, c in enumerate(active, 1):
+        try:
+            registry = json.loads(registry_path.read_text(encoding="utf-8"))
+            active = [c for c in registry["cohorts"] if c.get("is_active", True)]
+        except (OSError, json.JSONDecodeError, KeyError, TypeError):
+            emit_alert(alerts_path, "INVALID_REGISTRY", month, "Registry unreadable or malformed")
+            return 4
+        if not active:
+            emit_alert(alerts_path, "EMPTY_REGISTRY", month, "No active cohorts in registry")
+            return 4
+        reg_ok, reg_err = _validate_registry_entries(active, base_dir)
+        if not reg_ok:
+            emit_alert(alerts_path, "INVALID_REGISTRY", month, str(reg_err))
+            return 4
+
+        env_hash_key = os.environ.get("DG_DTS_DOMAIN_HASH_KEY", "").strip()
+        if env_hash_key:
+            hash_key = hashlib.sha256(env_hash_key.encode("utf-8")).digest()
+        else:
+            hash_key = secrets.token_bytes(32)
+
+        scan_start_utc = utc_now_iso()
+        out_overrides: dict[str, pathlib.Path] = {}
+        scan_failures: dict[str, str] = {}
+        expected_slots: dict[str, str] = {}
+
+        if mode == "scan":
+            if runner_dir is None:
+                emit_alert(alerts_path, "RUNNER_MISSING", month, "--runner-dir is required in scan mode")
+                return 5
+            rok, rerr = _verify_runner_dir(runner_dir)
+            if not rok:
+                emit_alert(alerts_path, "RUNNER_CHECKSUM_FAIL", month, str(rerr))
+                return 5
+            runner_script = runner_dir / "dnssec_v4_runner.py"
+            run_out_root = month_dir / "raw_runs"
+            run_out_root.mkdir(parents=True, exist_ok=True)
+            for idx, c in enumerate(active, 1):
+                slug = c["slug"]
+                prep = _safe_child_path(base_dir, c["prep_dir"], "prep_dir")
+                dom_file = _safe_child_path(prep, c["domain_file"], "domain_file")
+                set_file = _safe_child_path(prep, c["settings_file"], "settings_file")
+                slot = f"S-M{month.replace('-', '')}{idx:02d}"
+                expected_slots[slug] = slot
+                rc = 1
+                succeeded_out: pathlib.Path | None = None
+                attempts_run = 0
+                for attempt in range(1, 3):
+                    attempt_out = _safe_child_path(run_out_root, f"{slug}/attempt_{attempt}/out", "attempt_out")
+                    if attempt_out.exists():
+                        continue
+                    attempts_run += 1
+                    cmd = [
+                        sys.executable, "-B", str(runner_script),
+                        "--settings", str(set_file),
+                        "--slot", slot,
+                        "--domains", str(dom_file),
+                        "--out-dir", str(attempt_out),
+                    ]
+                    try:
+                        rc = subprocess.run(cmd, timeout=RUNNER_TIMEOUT_SECONDS).returncode
+                    except subprocess.TimeoutExpired:
+                        rc = 124
+                    if rc == 0:
+                        succeeded_out = attempt_out
+                        break
+                if succeeded_out is not None:
+                    out_overrides[slug] = succeeded_out
+                else:
+                    scan_failures[slug] = "scan_attempts_exhausted" if attempts_run == 0 else f"runner_failed_rc_{rc}"
+                    emit_alert(alerts_path, "SCAN_INCOMPLETE", month, f"Cohort {slug} failed ({scan_failures[slug]})")
+
+        results: list[dict[str, Any]] = []
+        for c in active:
             slug = c["slug"]
-            prep = base_dir / c["prep_dir"]
-            slot = f"S-M{month.replace('-', '')}{idx:02d}"
-            # Runner refuses existing --out-dir: give every retry a fresh attempt directory.
-            rc = 1
-            chosen_out: pathlib.Path | None = None
-            for attempt in range(1, 3):
-                attempt_out = run_out_root / slug / f"attempt_{attempt}" / "out"
-                if attempt_out.exists():
-                    continue
-                chosen_out = attempt_out
-                cmd = [
-                    "python3", "-B", str(runner_script),
-                    "--settings", str(prep / c["settings_file"]),
-                    "--slot", slot,
-                    "--domains", str(prep / c["domain_file"]),
-                    "--out-dir", str(attempt_out),
-                ]
-                rc = subprocess.run(cmd).returncode
-                if rc == 0:
-                    break
-            if chosen_out is not None:
-                out_overrides[slug] = chosen_out
-            if rc != 0:
-                emit_alert(alerts_path, "SCAN_INCOMPLETE", month, f"Cohort {slug} failed after retry (rc={rc})")
+            if mode == "scan" and slug in scan_failures:
+                results.append({"slug": slug, "ok": False, "error": scan_failures[slug]})
+                continue
+            results.append(
+                verify_and_summarize_cohort(
+                    c,
+                    base_dir,
+                    out_overrides.get(slug),
+                    hash_key=hash_key,
+                    expected_slot=expected_slots.get(slug) if mode == "scan" else None,
+                    require_month=month if mode == "scan" else None,
+                )
+            )
+        failed = [r for r in results if not r.get("ok")]
+        passed = [r for r in results if r.get("ok")]
 
-    results = [verify_and_summarize_cohort(c, base_dir, out_overrides.get(c["slug"])) for c in active]
-    failed = [r for r in results if not r.get("ok")]
-    passed = [r for r in results if r.get("ok")]
+        review_reasons: list[str] = []
+        if failed:
+            review_reasons.append(f"incomplete_cohorts:{len(failed)}/{len(active)}")
+            emit_alert(alerts_path, "SCAN_INCOMPLETE", month, "One or more cohorts incomplete", {"failed": [f["slug"] for f in failed]})
 
-    review_reasons: list[str] = []
-    if failed:
-        review_reasons.append(f"incomplete_cohorts:{len(failed)}/{len(active)}")
-        emit_alert(alerts_path, "SCAN_INCOMPLETE", month, "One or more cohorts incomplete", {"failed": [f["slug"] for f in failed]})
+        rule_stacks = sorted({r["rule_stack"] for r in passed if r.get("rule_stack")})
+        if len(rule_stacks) > 1:
+            review_reasons.append("mixed_rule_stacks")
+        total_differs = sum(r["passes_differ_count"] for r in passed)
+        if total_differs > ANOMALY_MAX_DIFFERS:
+            review_reasons.append(f"high_pass_differs:{total_differs}")
 
-    rule_stacks = sorted({r["rule_stack"] for r in passed if r.get("rule_stack")})
-    if len(rule_stacks) > 1:
-        review_reasons.append("mixed_rule_stacks")
-    total_differs = sum(r["passes_differ_count"] for r in passed)
-    if total_differs > ANOMALY_MAX_DIFFERS:
-        review_reasons.append(f"high_pass_differs:{total_differs}")
+        union_summary, curr_union_map, conflicts = compute_dedup_union(passed)
+        if conflicts > 0:
+            review_reasons.append(f"cross_cohort_conflicts:{conflicts}")
 
-    union_summary, curr_union_map, conflicts = compute_dedup_union(passed)
-    if conflicts > 0:
-        review_reasons.append(f"cross_cohort_conflicts:{conflicts}")
+        mom_delta = None
+        if prev_month:
+            try:
+                pm_dir = _safe_child_path(archive_root, prev_month, "prev_month_dir")
+            except ValueError:
+                emit_alert(alerts_path, "INVALID_PREV_MONTH", month, "Unsafe prev_month path")
+                return 2
+            pm_agg_p = pm_dir / "aggregate.json"
+            pm_map_p = pm_dir / "hashed_observations.json"
+            if pm_agg_p.is_file() and pm_map_p.is_file():
+                if not _verify_prev_month_manifest(pm_dir):
+                    review_reasons.append("prev_month_manifest_invalid")
+                else:
+                    pm_agg = json.loads(pm_agg_p.read_text(encoding="utf-8"))
+                    if pm_agg.get("completeness_status") != "COMPLETE" or pm_agg.get("requires_human_review"):
+                        review_reasons.append("prev_month_unverified_skipped")
+                    else:
+                        pm_map = json.loads(pm_map_p.read_text(encoding="utf-8"))
+                        prev_cohorts = {c["slug"]: c for c in pm_agg.get("cohorts", [])}
+                        prev_rule_stacks = pm_agg.get("rule_stacks", [])
+                        if prev_rule_stacks and rule_stacks and prev_rule_stacks != rule_stacks:
+                            review_reasons.append("methodology_rule_stack_changed")
+                        mom_delta, anom_flags = compute_mom_delta(curr_union_map, pm_map, passed, prev_cohorts)
+                        review_reasons.extend(anom_flags)
 
-    mom_delta = None
-    if prev_month:
-        pm_dir = archive_root / prev_month
-        pm_agg_p = pm_dir / "aggregate.json"
-        pm_map_p = pm_dir / "hashed_observations.json"
-        if pm_agg_p.is_file() and pm_map_p.is_file():
-            pm_agg = json.loads(pm_agg_p.read_text(encoding="utf-8"))
-            pm_map = json.loads(pm_map_p.read_text(encoding="utf-8"))
-            prev_cohorts = {c["slug"]: c for c in pm_agg.get("cohorts", [])}
-            prev_rule_stacks = pm_agg.get("rule_stacks", [])
-            if prev_rule_stacks and rule_stacks and prev_rule_stacks != rule_stacks:
-                review_reasons.append("methodology_rule_stack_changed")
-            mom_delta, anom_flags = compute_mom_delta(curr_union_map, pm_map, passed, prev_cohorts)
-            review_reasons.extend(anom_flags)
+        completeness = "COMPLETE" if not failed else "INCOMPLETE"
+        requires_review = bool(review_reasons)
+        public_cohorts = [{k: v for k, v in r.items() if not k.startswith("_")} for r in passed]
+        all_plaintext: set[str] = set()
+        for r in passed:
+            all_plaintext.update(r.get("_plaintext_domains", set()))
 
-    completeness = "COMPLETE" if not failed else "INCOMPLETE"
-    requires_review = bool(review_reasons)
-    public_cohorts = [{k: v for k, v in r.items() if k != "_hashed_map"} for r in passed]
-    country_summary = _group_breakdown(public_cohorts, "country")
-    sector_summary = _group_breakdown(public_cohorts, "sector")
-
-    agg = {
-        "schema_version": SCHEMA_VERSION,
-        "month": month,
-        "generated_utc": utc_now_iso(),
-        "scan_start_utc": scan_start_utc,
-        "methodology_version": METHODOLOGY_VERSION,
-        "rule_stacks": rule_stacks,
-        "completeness_status": completeness,
-        "expected_cohorts": len(active),
-        "verified_cohorts": len(passed),
-        "failed_cohorts": [{"slug": f["slug"], "error": f.get("error")} for f in failed],
-        "deduplicated_union": union_summary,
-        "country_summary": country_summary,
-        "sector_summary": sector_summary,
-        "mom_delta": mom_delta,
-        "requires_human_review": requires_review,
-        "review_reasons": review_reasons,
-        "cohorts": public_cohorts,
-    }
-
-    report_html = render_report_html(agg)
-    val_errs = validate_generated_report(report_html, agg)
-    if val_errs:
-        emit_alert(alerts_path, "VALIDATION_FAILED", month, "Generated report failed quality gate", {"errors": val_errs})
-        return 6
-
-    month_dir.mkdir(parents=True, exist_ok=True)
-    agg_path = month_dir / "aggregate.json"
-    map_path = month_dir / "hashed_observations.json"
-    csv_path = month_dir / "aggregate.csv"
-    rep_path = month_dir / "report.html"
-
-    agg_path.write_text(json.dumps(agg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    map_path.write_text(json.dumps(curr_union_map, sort_keys=True) + "\n", encoding="utf-8")
-    os.chmod(map_path, 0o600)
-
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(["slug", "label", "country", "sector", "listed", "clear", "validating", "signed_no_ds", "not_signed", "nxdomain", "other", "validating_pct_listed", "validating_pct_clear", "summary_sha256"])
-    for c in public_cohorts:
-        w.writerow([c["slug"], c["label"], c["country"], c["sector"], c["listed"], c["clear"], c["validating"], c["signed_no_ds"], c["not_signed"], c["nxdomain"], c["other"], c["validating_pct_listed"], c["validating_pct_clear"], c["summary_sha256"]])
-    csv_path.write_text(buf.getvalue(), encoding="utf-8")
-    rep_path.write_text(report_html, encoding="utf-8")
-
-    manifest_lines = [f"{sha256_file(p)}  {p.name}" for p in (agg_path, csv_path, rep_path, map_path)]
-    manifest_path = month_dir / "manifest.sha256"
-    manifest_path.write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
-
-    # Central website pointer advances ONLY when COMPLETE and clean (never overwrites prior complete month!)
-    if completeness == "COMPLETE" and not requires_review:
-        latest_path = archive_root / "latest_verified.json"
-        latest_payload = {
+        agg = {
             "schema_version": SCHEMA_VERSION,
-            "latest_verified_month": month,
-            "generated_utc": agg["generated_utc"],
+            "month": month,
+            "generated_utc": utc_now_iso(),
+            "scan_start_utc": scan_start_utc,
             "methodology_version": METHODOLOGY_VERSION,
-            "deduplicated_union": union_summary,
+            "rule_stacks": rule_stacks,
+            "completeness_status": completeness,
+            "expected_cohorts": len(active),
             "verified_cohorts": len(passed),
-            "aggregate_sha256": sha256_file(agg_path),
-            "manifest_sha256": sha256_file(manifest_path),
-            "report_relpath": f"{month}/report.html",
+            "failed_cohorts": [{"slug": f["slug"], "error": f.get("error")} for f in failed],
+            "deduplicated_union": union_summary,
+            "country_summary": _group_breakdown(public_cohorts, "country"),
+            "sector_summary": _group_breakdown(public_cohorts, "sector"),
+            "mom_delta": mom_delta,
+            "requires_human_review": requires_review,
+            "review_reasons": review_reasons,
+            "cohorts": public_cohorts,
         }
-        latest_path.write_text(json.dumps(latest_payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    else:
-        emit_alert(alerts_path, "ANOMALY_FLAGGED", month, "Monthly archive staged; latest_verified.json NOT updated pending human review", {"reasons": review_reasons})
 
-    print(json.dumps({
-        "ok": True,
-        "month": month,
-        "completeness": completeness,
-        "verified_cohorts": len(passed),
-        "failed_cohorts": len(failed),
-        "unique_domains": union_summary["unique_domains"],
-        "validating": union_summary["validating"],
-        "validating_pct_listed": union_summary["validating_pct_listed"],
-        "requires_human_review": requires_review,
-        "review_reasons": review_reasons,
-        "archive_dir": str(month_dir),
-    }))
-    return 0
+        agg_json_text = json.dumps(agg, indent=2, sort_keys=True) + "\n"
+        buf = io.StringIO()
+        w = csv.writer(buf)
+        w.writerow(["slug", "label", "country", "sector", "listed", "clear", "validating", "signed_no_ds", "not_signed", "nxdomain", "other", "validating_pct_listed", "validating_pct_clear", "summary_sha256"])
+        for c in public_cohorts:
+            w.writerow([
+                _csv_safe(c["slug"]), _csv_safe(c["label"]), _csv_safe(c["country"]), _csv_safe(c["sector"]),
+                c["listed"], c["clear"], c["validating"], c["signed_no_ds"], c["not_signed"], c["nxdomain"], c["other"],
+                c["validating_pct_listed"], c["validating_pct_clear"], _csv_safe(c["summary_sha256"]),
+            ])
+        csv_text = buf.getvalue()
+        report_html = render_report_html(agg)
+
+        val_errs = validate_generated_report(
+            report_html, agg, agg_json_text=agg_json_text, csv_text=csv_text, plaintext_domains=all_plaintext
+        )
+        if val_errs:
+            emit_alert(alerts_path, "VALIDATION_FAILED", month, "Generated report failed quality gate", {"errors": val_errs})
+            return 6
+
+        # Re-check PUBLISHED.lock immediately before committing atomically
+        if (month_dir / "PUBLISHED.lock").is_file():
+            emit_alert(alerts_path, "OVERWRITE_REFUSED", month, "Month locked while run was in progress")
+            return 3
+
+        month_dir.mkdir(parents=True, exist_ok=True)
+        agg_path = month_dir / "aggregate.json"
+        map_path = month_dir / "hashed_observations.json"
+        csv_path = month_dir / "aggregate.csv"
+        rep_path = month_dir / "report.html"
+        pub_manifest_path = month_dir / "public_manifest.sha256"
+        int_manifest_path = month_dir / "manifest.sha256"
+
+        _atomic_write_text(agg_path, agg_json_text, mode=0o644)
+        _atomic_write_text(map_path, json.dumps(curr_union_map, sort_keys=True) + "\n", mode=0o600)
+        _atomic_write_text(csv_path, csv_text, mode=0o644)
+        _atomic_write_text(rep_path, report_html, mode=0o644)
+
+        pub_lines = [f"{sha256_file(p)}  {p.name}" for p in (agg_path, csv_path, rep_path)]
+        int_lines = pub_lines + [f"{sha256_file(map_path)}  {map_path.name}"]
+        _atomic_write_text(pub_manifest_path, "\n".join(pub_lines) + "\n", mode=0o644)
+        _atomic_write_text(int_manifest_path, "\n".join(int_lines) + "\n", mode=0o600)
+
+        if completeness == "COMPLETE" and not requires_review:
+            latest_payload = {
+                "schema_version": SCHEMA_VERSION,
+                "latest_verified_month": month,
+                "generated_utc": agg["generated_utc"],
+                "methodology_version": METHODOLOGY_VERSION,
+                "deduplicated_union": union_summary,
+                "verified_cohorts": len(passed),
+                "aggregate_sha256": sha256_file(agg_path),
+                "public_manifest_sha256": sha256_file(pub_manifest_path),
+                "report_relpath": f"{month}/report.html",
+            }
+            _atomic_write_text(archive_root / "latest_verified.json", json.dumps(latest_payload, indent=2, sort_keys=True) + "\n", mode=0o644)
+        else:
+            emit_alert(alerts_path, "ANOMALY_FLAGGED", month, "Monthly archive staged; latest_verified.json NOT updated pending human review", {"reasons": review_reasons})
+
+        print(json.dumps({
+            "ok": completeness == "COMPLETE",
+            "month": month,
+            "completeness": completeness,
+            "verified_cohorts": len(passed),
+            "failed_cohorts": len(failed),
+            "unique_domains": union_summary["unique_domains"],
+            "validating": union_summary["validating"],
+            "validating_pct_listed": union_summary["validating_pct_listed"],
+            "requires_human_review": requires_review,
+            "review_reasons": review_reasons,
+            "archive_dir": str(month_dir),
+        }))
+        return 0 if completeness == "COMPLETE" else 7
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
 
 def main() -> int:
@@ -705,6 +1112,7 @@ def main() -> int:
     ap.add_argument("--runner-dir", default=None, help="Directory with dnssec_v4_runner.py and SHA256SUMS.txt (required for scan mode)")
     ap.add_argument("--archive-root", required=True)
     ap.add_argument("--alerts-log", required=True)
+    ap.add_argument("--force-restage", action="store_true", help="Allow restaging an unlocked month")
     args = ap.parse_args()
     prev = None if args.prev_month.lower() == "none" else args.prev_month
     return run_cycle(
@@ -716,6 +1124,7 @@ def main() -> int:
         mode=args.mode,
         prev_month=prev,
         runner_dir=pathlib.Path(args.runner_dir) if args.runner_dir else None,
+        force_restage=args.force_restage,
     )
 
 

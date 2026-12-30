@@ -54,8 +54,9 @@ class DnssecCryptoRefTests(unittest.TestCase):
         # Direct lowercase digest dict also matches (LOW-2)
         ds_lower = dict(ds256, digest=d256.lower())
         self.assertTrue(cr.match_ds_to_dnskeys("bank.example", ds_lower, [dk])["matched"])
-        # Missing rdataWire does not raise KeyError
+        # Missing rdataWire does not raise KeyError; bool keyTag/alg rejected (F08)
         self.assertFalse(cr.match_ds_to_dnskeys("bank.example", ds256, [{"isZoneKey": True, "protocol": 3}])["matched"])
+        self.assertFalse(cr.match_ds_to_dnskeys("bank.example", dict(ds256, keyTag=1, algorithm=1), [dict(dk, keyTag=True, algorithm=True)])["matched"])
         # Wrong domain fails
         self.assertFalse(cr.match_ds_to_dnskeys("other.example", ds256, [dk])["matched"])
         # Flip 1 nibble -> fail
@@ -119,34 +120,44 @@ class DnssecCryptoRefTests(unittest.TestCase):
         self.assertFalse(cr.match_ds_to_dnskeys("g.example", gost, [])["matched"])
 
     def test_rrsig_fields_expiry_root_and_rejections(self) -> None:
+        # Valid 64-byte ECDSA P-256 signature (RFC 6605 §4)
+        sig64 = base64.b64encode(bytes(range(64))).decode("ascii")
         now_ms = int(datetime.datetime(2026, 12, 30, 12, 0, tzinfo=datetime.timezone.utc).timestamp() * 1000)
-        exp = cr.parse_rrsig_rdata("SOA 13 2 3600 20261229120000 20261220120000 12345 bank.example. AAAA", now_ms)
+        exp = cr.parse_rrsig_rdata(f"SOA 13 2 3600 20261229120000 20261220120000 12345 bank.example. {sig64}", now_ms)
         self.assertTrue(exp["isExpired"])
         self.assertFalse(exp["isNotYetValid"])
-        # Root signer '.' supported (MED-3)
+        # Root signer '.' supported (MED-3); alg 8 variable RSA sig
         root_sig = cr.parse_rrsig_rdata("DNSKEY 8 0 172800 20270110120000 20261220120000 20326 . AAAA", now_ms)
         self.assertEqual(root_sig["signerName"], ".")
-        fut = cr.parse_rrsig_rdata("SOA 13 2 3600 20270110120000 20270102120000 12345 bank.example. AAAA", now_ms)
+        # labels=127 valid per RFC 1035/4034 (F08)
+        lbl127 = cr.parse_rrsig_rdata(f"SOA 13 127 3600 20270110120000 20261220120000 12345 bank.example. {sig64}", now_ms)
+        self.assertEqual(lbl127["labels"], 127)
+        fut = cr.parse_rrsig_rdata(f"SOA 13 2 3600 20270110120000 20270102120000 12345 bank.example. {sig64}", now_ms)
         self.assertTrue(fut["isNotYetValid"])
-        inv = cr.parse_rrsig_rdata("SOA 13 2 3600 20261220120000 20261229120000 12345 bank.example. AAAA", now_ms)
+        inv = cr.parse_rrsig_rdata(f"SOA 13 2 3600 20261220120000 20261229120000 12345 bank.example. {sig64}", now_ms)
         self.assertTrue(inv["invalidWindow"])
+        eq_inv = cr.parse_rrsig_rdata(f"SOA 13 2 3600 20261229120000 20261229120000 12345 bank.example. {sig64}", now_ms)
+        self.assertTrue(eq_inv["invalidWindow"])
 
-        # MED-1 negative checks
+        # MED-1 & F08 negative checks
         for bad in (
-            "SOA -1 2 3600 20270101000000 20260101000000 12345 bank.example. AAAA",
-            "SOA 13 not_int 3600 20270101000000 20260101000000 12345 bank.example. AAAA",
-            "SOA 13 2 3600 20270101000000 20260101000000 999999 bank.example. AAAA",
+            f"SOA -1 2 3600 20270101000000 20260101000000 12345 bank.example. {sig64}",
+            f"SOA 13 not_int 3600 20270101000000 20260101000000 12345 bank.example. {sig64}",
+            f"SOA 13 128 3600 20270101000000 20260101000000 12345 bank.example. {sig64}",
+            f"TYPE99999 13 2 3600 20270101000000 20260101000000 12345 bank.example. {sig64}",
+            f"SOA 13 2 3600 20270101000000 20260101000000 999999 bank.example. {sig64}",
             "SOA 13 2 3600 20270101000000 20260101000000 12345 bank.example. not!base64",
-            "SOA 13 2 3600 99999999999 20260101000000 12345 bank.example. AAAA",
-            "SOA 13 2 3600 ٢٠٢٦١٢٣٠١٢٠٠٠٠ 20260101000000 12345 bank.example. AAAA",
-            "SOA 13 2 3600 ١٧٦٧٢٢٥٦٠٠ 20260101000000 12345 bank.example. AAAA",
+            "SOA 13 2 3600 20270101000000 20260101000000 12345 bank.example. AAAA",  # 3B != 64B for alg 13
+            f"SOA 13 2 3600 99999999999 20260101000000 12345 bank.example. {sig64}",
+            f"SOA 13 2 3600 ٢٠٢٦١٢٣٠١٢٠٠٠٠ 20260101000000 12345 bank.example. {sig64}",
+            f"SOA 13 2 3600 ١٧٦٧٢٢٥٦٠٠ 20260101000000 12345 bank.example. {sig64}",
             "SOA 13 2 3600 20270101000000 20260101000000 12345 bank.example. AB==",
             "SOA 13 2 3600 20270101000000 20260101000000 12345 bank.example. AAAA==",
         ):
             with self.assertRaises(ValueError, msg=bad):
                 cr.parse_rrsig_rdata(bad, now_ms)
         with self.assertRaises(ValueError):
-            cr.parse_rrsig_rdata("SOA 13 2 3600 20270101000000 20260101000000 12345 bank.example. AAAA", True)  # bool now_ms
+            cr.parse_rrsig_rdata(f"SOA 13 2 3600 20270101000000 20260101000000 12345 bank.example. {sig64}", True)  # bool now_ms
 
     def test_nsec3param_rfc5155_and_nsec3_flags(self) -> None:
         # RFC 5155 §4.1.2: Flags MUST be 0 on NSEC3PARAM; non-zero -> mustIgnore=True (no optOut field!)
@@ -215,6 +226,30 @@ class DnssecCryptoRefTests(unittest.TestCase):
         self.assertEqual(v30["totalResolversChecked"], 0)
         self.assertEqual(by_id["V26_STALE_EXTRA_DS_PENALIZED"]["dimensions"]["technical"]["keyManagement"], 65)
         self.assertEqual(by_id["V26_STALE_EXTRA_DS_PENALIZED"]["dimensions"]["technical"]["delegationConsistency"], 75)
+
+    def test_verifier_f05_subdomain_bool_and_missing_iszonekey(self) -> None:
+        now_ms = ver.parse_iso_ms("2026-12-30T12:00:00Z")
+        sub = ver.evaluate_dns_trust_score({
+            "checkReport": {
+                "domain": "www.bank.example", "status": "PROTECTED",
+                "nameservers": ["ns1.bank.example", "ns2.bank.example"],
+                "findings": [{"code": "NOT_ZONE_APEX", "severity": "INFO"}],
+                "dnssec": {"dsCount": 0, "matchedDsCount": 0, "dnskeyCount": 0, "validatedByResolvers": 2, "totalResolversChecked": 2},
+            }
+        }, now_ms=now_ms)
+        self.assertNotEqual(sub["classification"], "UNSIGNED")
+        self.assertEqual(sub["classification"], "INDETERMINATE")
+
+        bool_cnt = ver.evaluate_dns_trust_score({
+            "checkReport": {
+                "domain": "bool.example", "status": "PROTECTED",
+                "nameservers": ["ns1.bool.example", "ns2.bool.example"],
+                "findings": [],
+                "dnssec": {"dsCount": 1, "matchedDsCount": 1, "dnskeyCount": 1, "validatedByResolvers": True, "totalResolversChecked": 2},
+            }
+        }, now_ms=now_ms)
+        self.assertEqual(bool_cnt["classification"], "INDETERMINATE")
+        self.assertLessEqual(bool_cnt["scores"]["overallAssurance"], 20)
 
 
 if __name__ == "__main__":
