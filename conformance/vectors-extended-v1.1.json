@@ -1,0 +1,273 @@
+{
+  "suite_id": "dg-dts-v1.1-extended-conformance",
+  "schema_version": "1.0-draft",
+  "scoring_engine_target": "1.0.0-dg-dts-draft",
+  "now_iso": "2026-12-29T12:00:00.000Z",
+  "description": "Additive extended RFC 2606 conformance vectors (V23-V30). Keeps core vectors.json (SHA-256 95869f2d...e381) immutable for draft-secchi-dg-dts-00.",
+  "vectors": [
+    {
+      "id": "V23_RRSIG_NOT_YET_VALID_BROKEN",
+      "description": "RRSIG inception in the future must classify SIGNED_BROKEN, signatureLifecycle=0, cap overall <= 20.",
+      "input": {
+        "checkReport": {
+          "domain": "future-sig.example",
+          "status": "BROKEN",
+          "nameservers": ["ns1.future-sig.example", "ns2.future-sig.example"],
+          "findings": [{ "code": "RRSIG_NOT_YET_VALID" }],
+          "dnssec": {
+            "dsCount": 1, "matchedDsCount": 1, "dnskeyCount": 2, "validatedByResolvers": 0, "totalResolversChecked": 2,
+            "publishedDs": [{ "keyTag": 11111, "algorithm": 13, "digestType": 2 }],
+            "dnskeys": [
+              { "flags": 257, "algorithm": 13, "role": "KSK", "isZoneKey": true, "isRevoked": false },
+              { "flags": 256, "algorithm": 13, "role": "ZSK", "isZoneKey": true, "isRevoked": false }
+            ],
+            "soonestRrsigExpiryHours": 200
+          }
+        }
+      },
+      "expect": {
+        "classification": "SIGNED_BROKEN",
+        "assuranceLevelCode": "LEVEL_1_DNSSEC_OBSERVED",
+        "assuranceLevel": 1,
+        "overallMax": 20,
+        "isRegulatoryCertification": false
+      }
+    },
+    {
+      "id": "V24_RRSIG_EXPIRING_IMMINENT_BLOCKS_L4",
+      "description": "Imminent RRSIG expiry (<24h) blocks LEVEL_4 even with full governance.",
+      "input": {
+        "checkReport": {
+          "domain": "imminent.example",
+          "status": "PROTECTED",
+          "nameservers": ["ns1.imminent.example", "ns2.imminent.example"],
+          "findings": [{ "code": "RRSIG_EXPIRING_IMMINENT" }],
+          "dnssec": {
+            "dsCount": 1, "matchedDsCount": 1, "dnskeyCount": 2, "validatedByResolvers": 2, "totalResolversChecked": 2,
+            "publishedDs": [{ "keyTag": 12345, "algorithm": 13, "digestType": 2 }],
+            "dnskeys": [
+              { "flags": 257, "algorithm": 13, "role": "KSK", "isZoneKey": true, "isRevoked": false },
+              { "flags": 256, "algorithm": 13, "role": "ZSK", "isZoneKey": true, "isRevoked": false }
+            ],
+            "soonestRrsigExpiryHours": 12
+          }
+        },
+        "governance": {
+          "domainOwnershipVerified": true, "continuousMonitoringEnabled": true, "historicalStoreEnabled": true,
+          "scanPolicyConfigured": true, "alertingConfigured": true, "escalationPolicyDefined": true,
+          "incidentPlaybookAttested": true, "rollbackPlanDocumented": true, "twoPersonApprovalEnforced": true,
+          "preflightSafetyGateEnabled": true, "readOnlyByDefault": true, "keyRolloverProcedureDocumented": true,
+          "signedReceiptsEnabled": true, "immutableAuditLogEnabled": true, "retentionPolicyConfigured": true,
+          "remediationEvidenceStored": true
+        }
+      },
+      "expect": {
+        "classification": "SIGNED_VALIDATED",
+        "assuranceLevelCode": "LEVEL_3_CONTINUOUSLY_MONITORED",
+        "assuranceLevel": 3,
+        "isRegulatoryCertification": false
+      }
+    },
+    {
+      "id": "V25_RRSIG_EXPIRING_SOON_BLOCKS_L4",
+      "description": "Expiring-soon RRSIG (24-72h) sets signatureLifecycle=60 and blocks LEVEL_4.",
+      "input": {
+        "checkReport": {
+          "domain": "soon.example",
+          "status": "PROTECTED",
+          "nameservers": ["ns1.soon.example", "ns2.soon.example"],
+          "findings": [{ "code": "RRSIG_EXPIRING_SOON" }],
+          "dnssec": {
+            "dsCount": 1, "matchedDsCount": 1, "dnskeyCount": 2, "validatedByResolvers": 2, "totalResolversChecked": 2,
+            "publishedDs": [{ "keyTag": 12345, "algorithm": 13, "digestType": 2 }],
+            "dnskeys": [
+              { "flags": 257, "algorithm": 13, "role": "KSK", "isZoneKey": true, "isRevoked": false },
+              { "flags": 256, "algorithm": 13, "role": "ZSK", "isZoneKey": true, "isRevoked": false }
+            ],
+            "soonestRrsigExpiryHours": 48
+          }
+        },
+        "governance": {
+          "domainOwnershipVerified": true, "continuousMonitoringEnabled": true, "historicalStoreEnabled": true,
+          "scanPolicyConfigured": true, "alertingConfigured": true, "escalationPolicyDefined": true,
+          "incidentPlaybookAttested": true, "rollbackPlanDocumented": true, "twoPersonApprovalEnforced": true,
+          "preflightSafetyGateEnabled": true, "readOnlyByDefault": true, "keyRolloverProcedureDocumented": true,
+          "signedReceiptsEnabled": true, "immutableAuditLogEnabled": true, "retentionPolicyConfigured": true,
+          "remediationEvidenceStored": true
+        }
+      },
+      "expect": {
+        "classification": "SIGNED_VALIDATED",
+        "assuranceLevelCode": "LEVEL_3_CONTINUOUSLY_MONITORED",
+        "assuranceLevel": 3,
+        "isRegulatoryCertification": false
+      }
+    },
+    {
+      "id": "V26_STALE_EXTRA_DS_PENALIZED",
+      "description": "Stale extra DS record reduces chainOfTrust to 80 and lowers keyManagement without falsely marking SIGNED_BROKEN.",
+      "input": {
+        "checkReport": {
+          "domain": "stale-ds.example",
+          "status": "PROTECTED",
+          "nameservers": ["ns1.stale-ds.example", "ns2.stale-ds.example"],
+          "findings": [{ "code": "STALE_EXTRA_DS_PRESENT" }],
+          "dnssec": {
+            "dsCount": 2, "matchedDsCount": 1, "dnskeyCount": 2, "validatedByResolvers": 2, "totalResolversChecked": 2,
+            "publishedDs": [
+              { "keyTag": 12345, "algorithm": 13, "digestType": 2 },
+              { "keyTag": 54321, "algorithm": 13, "digestType": 2 }
+            ],
+            "dnskeys": [
+              { "flags": 257, "algorithm": 13, "role": "KSK", "isZoneKey": true, "isRevoked": false },
+              { "flags": 256, "algorithm": 13, "role": "ZSK", "isZoneKey": true, "isRevoked": false }
+            ],
+            "soonestRrsigExpiryHours": 180
+          }
+        }
+      },
+      "expect": {
+        "classification": "SIGNED_VALIDATED",
+        "assuranceLevelCode": "LEVEL_2_DNSSEC_VALIDATED",
+        "assuranceLevel": 2,
+        "isRegulatoryCertification": false
+      }
+    },
+    {
+      "id": "V27_UNKNOWN_DS_DIGEST99_FAIL_CLOSED",
+      "description": "Unknown parent DS digest type 99 fails closed (algorithmHygiene <= 40) and blocks LEVEL_4.",
+      "input": {
+        "checkReport": {
+          "domain": "unknown-ds.example",
+          "status": "PROTECTED",
+          "nameservers": ["ns1.unknown-ds.example", "ns2.unknown-ds.example"],
+          "findings": [],
+          "dnssec": {
+            "dsCount": 1, "matchedDsCount": 1, "dnskeyCount": 2, "validatedByResolvers": 2, "totalResolversChecked": 2,
+            "publishedDs": [{ "keyTag": 12345, "algorithm": 13, "digestType": 99 }],
+            "dnskeys": [
+              { "flags": 257, "algorithm": 13, "role": "KSK", "isZoneKey": true, "isRevoked": false },
+              { "flags": 256, "algorithm": 13, "role": "ZSK", "isZoneKey": true, "isRevoked": false }
+            ],
+            "soonestRrsigExpiryHours": 180
+          }
+        },
+        "governance": {
+          "domainOwnershipVerified": true, "continuousMonitoringEnabled": true, "historicalStoreEnabled": true,
+          "scanPolicyConfigured": true, "alertingConfigured": true, "escalationPolicyDefined": true,
+          "incidentPlaybookAttested": true, "rollbackPlanDocumented": true, "twoPersonApprovalEnforced": true,
+          "preflightSafetyGateEnabled": true, "readOnlyByDefault": true, "keyRolloverProcedureDocumented": true,
+          "signedReceiptsEnabled": true, "immutableAuditLogEnabled": true, "retentionPolicyConfigured": true,
+          "remediationEvidenceStored": true
+        }
+      },
+      "expect": {
+        "classification": "SIGNED_VALIDATED",
+        "assuranceLevelCode": "LEVEL_3_CONTINUOUSLY_MONITORED",
+        "assuranceLevel": 3,
+        "isRegulatoryCertification": false
+      }
+    },
+    {
+      "id": "V28_CSK_SINGLE_KEY_VALID",
+      "description": "Combined Signing Key (CSK, flags=257 only) qualifies cleanly for LEVEL_4 when fully governed.",
+      "input": {
+        "checkReport": {
+          "domain": "csk.example",
+          "status": "PROTECTED",
+          "nameservers": ["ns1.csk.example", "ns2.csk.example"],
+          "findings": [],
+          "dnssec": {
+            "dsCount": 1, "matchedDsCount": 1, "dnskeyCount": 1, "validatedByResolvers": 2, "totalResolversChecked": 2,
+            "publishedDs": [{ "keyTag": 12345, "algorithm": 13, "digestType": 2 }],
+            "dnskeys": [{ "flags": 257, "algorithm": 13, "role": "KSK", "isZoneKey": true, "isRevoked": false }],
+            "soonestRrsigExpiryHours": 240,
+            "cdsPublished": true
+          }
+        },
+        "governance": {
+          "domainOwnershipVerified": true, "continuousMonitoringEnabled": true, "historicalStoreEnabled": true,
+          "scanPolicyConfigured": true, "alertingConfigured": true, "escalationPolicyDefined": true,
+          "incidentPlaybookAttested": true, "rollbackPlanDocumented": true, "twoPersonApprovalEnforced": true,
+          "preflightSafetyGateEnabled": true, "readOnlyByDefault": true, "keyRolloverProcedureDocumented": true,
+          "signedReceiptsEnabled": true, "immutableAuditLogEnabled": true, "retentionPolicyConfigured": true,
+          "remediationEvidenceStored": true
+        }
+      },
+      "expect": {
+        "classification": "SIGNED_VALIDATED",
+        "assuranceLevelCode": "LEVEL_4_OPERATIONALLY_ASSURED",
+        "assuranceLevel": 4,
+        "isRegulatoryCertification": false
+      }
+    },
+    {
+      "id": "V29_FUTURE_AUDIT_ISSUED_AT_BLOCKS_L5",
+      "description": "Independent audit attestation with issuedAtIso in the future must NOT grant LEVEL_5.",
+      "input": {
+        "checkReport": {
+          "domain": "future-audit.example",
+          "status": "PROTECTED",
+          "nameservers": ["ns1.future-audit.example", "ns2.future-audit.example"],
+          "findings": [],
+          "dnssec": {
+            "dsCount": 1, "matchedDsCount": 1, "dnskeyCount": 2, "validatedByResolvers": 2, "totalResolversChecked": 2,
+            "publishedDs": [{ "keyTag": 12345, "algorithm": 13, "digestType": 2 }],
+            "dnskeys": [
+              { "flags": 257, "algorithm": 13, "role": "KSK", "isZoneKey": true, "isRevoked": false },
+              { "flags": 256, "algorithm": 13, "role": "ZSK", "isZoneKey": true, "isRevoked": false }
+            ],
+            "soonestRrsigExpiryHours": 240,
+            "cdsPublished": true
+          }
+        },
+        "governance": {
+          "domainOwnershipVerified": true, "continuousMonitoringEnabled": true, "historicalStoreEnabled": true,
+          "scanPolicyConfigured": true, "alertingConfigured": true, "escalationPolicyDefined": true,
+          "incidentPlaybookAttested": true, "rollbackPlanDocumented": true, "twoPersonApprovalEnforced": true,
+          "preflightSafetyGateEnabled": true, "readOnlyByDefault": true, "keyRolloverProcedureDocumented": true,
+          "signedReceiptsEnabled": true, "immutableAuditLogEnabled": true, "retentionPolicyConfigured": true,
+          "remediationEvidenceStored": true
+        },
+        "independentAudit": {
+          "auditorName": "Independent Test Auditor LLP",
+          "independentFromDexmond": true,
+          "evidenceDigestSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "issuedAtIso": "2027-01-15T00:00:00Z",
+          "validUntilIso": "2027-12-31T00:00:00Z"
+        }
+      },
+      "expect": {
+        "classification": "SIGNED_VALIDATED",
+        "assuranceLevelCode": "LEVEL_4_OPERATIONALLY_ASSURED",
+        "assuranceLevel": 4,
+        "isRegulatoryCertification": false
+      }
+    },
+    {
+      "id": "V30_NEGATIVE_RESOLVER_COUNT_FAIL_CLOSED",
+      "description": "Negative validatedByResolvers must fail closed to INDETERMINATE and cap overall <= 20.",
+      "input": {
+        "checkReport": {
+          "domain": "neg-res.example",
+          "status": "PROTECTED",
+          "nameservers": ["ns1.neg-res.example", "ns2.neg-res.example"],
+          "findings": [],
+          "dnssec": {
+            "dsCount": 1, "matchedDsCount": 1, "dnskeyCount": 1, "validatedByResolvers": -1, "totalResolversChecked": 2,
+            "publishedDs": [{ "keyTag": 12345, "algorithm": 13, "digestType": 2 }],
+            "dnskeys": [{ "flags": 257, "algorithm": 13, "role": "KSK", "isZoneKey": true, "isRevoked": false }]
+          }
+        }
+      },
+      "expect": {
+        "classification": "INDETERMINATE",
+        "assuranceLevelCode": "LEVEL_1_DNSSEC_OBSERVED",
+        "assuranceLevel": 1,
+        "recursiveValidationState": "UNKNOWN",
+        "overallMax": 20,
+        "isRegulatoryCertification": false
+      }
+    }
+  ]
+}
