@@ -13,12 +13,10 @@ Global adoption fails when a single vendor controls scoring rules secretly, char
 4. **Neutral, Dated Evidence:** Public measurements state the exact scan UTC date, resolver set, query tuples, and methodology SHA-256. Unsigned zones are reported neutrally as `UNSIGNED`, never as "broken", "insecure", or "untrustworthy".
 5. **Commercial Firewall:** Commercial products (including DNSSEC Guardian) are *implementers* of DG-DTS, never the sole arbiter of compliance with it.
 
-## 2. Proposed Licensing (Owner Confirmation Before External Release)
+## 2. Licensing
 To maximize global implementation while preserving specification integrity:
-- **Specification text & crosswalks** (`draft-dexmond-dns-trust-standard-00.{md,xml}`, `GOVERNANCE.md`, `REGULATORY-CROSSWALK.json`): **CC BY 4.0** (free to copy, adapt, translate, and implement with attribution).
-- **Conformance checker, JSON Schema & test vectors** (`check_conformance.mjs`, `dg-dts-assessment.schema.json`, `vectors.json`): **Apache License 2.0** (patent grant, commercial-friendly implementation).
-
-*(Final license file placement in a public repository requires explicit owner confirmation.)*
+- **Specification text & crosswalks** (`draft-secchi-dg-dts-00.{txt,xml}`, `GOVERNANCE.md`, `REGULATORY-CROSSWALK.json`): **CC BY 4.0** (`LICENSE-CC-BY-4.0`, free to copy, adapt, translate, and implement with attribution).
+- **Conformance checker, JSON Schema & test vectors** (`check_conformance.mjs`, `dg-dts-assessment.schema.json`, `vectors.json`): **Apache License 2.0** (`LICENSE-APACHE-2.0`, patent grant, commercial-friendly implementation).
 
 ## 3. Revision Lifecycle & Semantic Versioning
 | Stage | Meaning | Gate to Advance |
