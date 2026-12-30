@@ -280,8 +280,9 @@ def emit_alert(alerts_path: pathlib.Path, code: str, month: str, message: str, d
     host, port, path, pinned_ip = target
     body = (json.dumps(rec, sort_keys=True) + "\n").encode("utf-8")
     ts = str(int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp()))
+    host_hdr = f"[{host}]" if ":" in host else host
     headers = {
-        "Host": host,
+        "Host": host_hdr,
         "Content-Type": "application/json",
         "User-Agent": "DG-DTS-Monthly/1.2",
         "X-DG-DTS-Timestamp": ts,
@@ -346,7 +347,7 @@ def _group_breakdown(cohorts: list[dict[str, Any]], key: str) -> list[dict[str, 
     return sorted(out, key=lambda x: (-x["validating_pct_listed"], -x["listed"], x[key]))
 
 
-def _validate_registry_entries(active: list[dict[str, Any]], base_dir: pathlib.Path) -> tuple[bool, str | None]:
+def _validate_registry_entries(active: list[dict[str, Any]], base_dir: pathlib.Path, *, require_settings: bool = False) -> tuple[bool, str | None]:
     seen_slugs: set[str] = set()
     for c in active:
         slug = c.get("slug")
@@ -358,7 +359,7 @@ def _validate_registry_entries(active: list[dict[str, Any]], base_dir: pathlib.P
         try:
             prep_dir = _safe_child_path(base_dir, c.get("prep_dir"), f"prep_dir:{slug}")
             _safe_child_path(prep_dir, c.get("domain_file"), f"domain_file:{slug}")
-            if c.get("settings_file") is not None:
+            if require_settings or c.get("settings_file") is not None:
                 _safe_child_path(prep_dir, c.get("settings_file"), f"settings_file:{slug}")
         except ValueError as exc:
             return False, str(exc)
@@ -501,6 +502,14 @@ def verify_and_summarize_cohort(
     pct_listed = round((val / listed) * 100.0, 1) if listed else 0.0
     pct_clear = round((val / clear) * 100.0, 1) if clear else 0.0
 
+    raw_differs = s.get("passes_differ_count")
+    if raw_differs is None:
+        differs_count = 0
+    elif isinstance(raw_differs, bool) or not isinstance(raw_differs, int) or raw_differs < 0:
+        return {"slug": slug, "ok": False, "error": "invalid_passes_differ_count"}
+    else:
+        differs_count = raw_differs
+
     return {
         "slug": slug,
         "label": str(entry.get("label", slug)),
@@ -511,7 +520,7 @@ def verify_and_summarize_cohort(
         "ok": True,
         "rule_stack": str(s.get("rule_stack", "")),
         "sidecars_ok": sc_ok,
-        "passes_differ_count": int(s.get("passes_differ_count") or 0),
+        "passes_differ_count": differs_count,
         "http_200": http_200,
         "http_total": http_total,
         "b64_ok": b64_ok,
@@ -805,23 +814,57 @@ def _verify_runner_dir(runner_dir: pathlib.Path) -> tuple[bool, str | None]:
 
 
 def _verify_prev_month_manifest(pm_dir: pathlib.Path) -> bool:
+    """Verify required public manifest entries AND private manifest hash for hashed_observations.json."""
+    required_pub = {"aggregate.json", "aggregate.csv", "report.html"}
     pub_m = pm_dir / "public_manifest.sha256"
     if not pub_m.is_file() or pub_m.is_symlink():
         return False
-    for line in pub_m.read_text(encoding="utf-8").splitlines():
+    seen_pub: set[str] = set()
+    try:
+        pub_lines = pub_m.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    for line in pub_lines:
         line = line.strip()
         if not line:
             continue
         parts = line.split(None, 1)
         if len(parts) != 2 or not _HEX64_RE.fullmatch(parts[0].lower()):
             return False
+        rel = parts[1].lstrip("*").strip()
         try:
-            fp = _safe_child_path(pm_dir, parts[1].lstrip("*").strip(), "prev_manifest_entry", must_exist=True)
+            fp = _safe_child_path(pm_dir, rel, "prev_manifest_entry", must_exist=True)
         except ValueError:
             return False
         if sha256_file(fp) != parts[0].lower():
             return False
-    return True
+        seen_pub.add(rel)
+    if not required_pub.issubset(seen_pub):
+        return False
+    int_m = pm_dir / "manifest.sha256"
+    if not int_m.is_file() or int_m.is_symlink():
+        return False
+    seen_int: set[str] = set()
+    try:
+        int_lines = int_m.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return False
+    for line in int_lines:
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not _HEX64_RE.fullmatch(parts[0].lower()):
+            return False
+        rel = parts[1].lstrip("*").strip()
+        try:
+            fp = _safe_child_path(pm_dir, rel, "prev_int_manifest_entry", must_exist=True)
+        except ValueError:
+            return False
+        if sha256_file(fp) != parts[0].lower():
+            return False
+        seen_int.add(rel)
+    return (required_pub | {"hashed_observations.json"}).issubset(seen_int)
 
 
 def run_cycle(
@@ -873,7 +916,7 @@ def run_cycle(
         if not active:
             emit_alert(alerts_path, "EMPTY_REGISTRY", month, "No active cohorts in registry")
             return 4
-        reg_ok, reg_err = _validate_registry_entries(active, base_dir)
+        reg_ok, reg_err = _validate_registry_entries(active, base_dir, require_settings=(mode == "scan"))
         if not reg_ok:
             emit_alert(alerts_path, "INVALID_REGISTRY", month, str(reg_err))
             return 4
@@ -979,21 +1022,25 @@ def run_cycle(
                 return 2
             pm_agg_p = pm_dir / "aggregate.json"
             pm_map_p = pm_dir / "hashed_observations.json"
-            if pm_agg_p.is_file() and pm_map_p.is_file():
+            if pm_agg_p.is_file() and pm_map_p.is_file() and not pm_agg_p.is_symlink() and not pm_map_p.is_symlink():
                 if not _verify_prev_month_manifest(pm_dir):
                     review_reasons.append("prev_month_manifest_invalid")
                 else:
-                    pm_agg = json.loads(pm_agg_p.read_text(encoding="utf-8"))
-                    if pm_agg.get("completeness_status") != "COMPLETE" or pm_agg.get("requires_human_review"):
-                        review_reasons.append("prev_month_unverified_skipped")
-                    else:
+                    try:
+                        pm_agg = json.loads(pm_agg_p.read_text(encoding="utf-8"))
                         pm_map = json.loads(pm_map_p.read_text(encoding="utf-8"))
-                        prev_cohorts = {c["slug"]: c for c in pm_agg.get("cohorts", [])}
-                        prev_rule_stacks = pm_agg.get("rule_stacks", [])
-                        if prev_rule_stacks and rule_stacks and prev_rule_stacks != rule_stacks:
-                            review_reasons.append("methodology_rule_stack_changed")
-                        mom_delta, anom_flags = compute_mom_delta(curr_union_map, pm_map, passed, prev_cohorts)
-                        review_reasons.extend(anom_flags)
+                    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                        review_reasons.append("prev_month_manifest_invalid")
+                    else:
+                        if pm_agg.get("completeness_status") != "COMPLETE" or pm_agg.get("requires_human_review"):
+                            review_reasons.append("prev_month_unverified_skipped")
+                        else:
+                            prev_cohorts = {c["slug"]: c for c in pm_agg.get("cohorts", [])}
+                            prev_rule_stacks = pm_agg.get("rule_stacks", [])
+                            if prev_rule_stacks and rule_stacks and prev_rule_stacks != rule_stacks:
+                                review_reasons.append("methodology_rule_stack_changed")
+                            mom_delta, anom_flags = compute_mom_delta(curr_union_map, pm_map, passed, prev_cohorts)
+                            review_reasons.extend(anom_flags)
 
         completeness = "COMPLETE" if not failed else "INCOMPLETE"
         requires_review = bool(review_reasons)
@@ -1043,7 +1090,7 @@ def run_cycle(
             return 6
 
         # Re-check PUBLISHED.lock immediately before committing atomically
-        if (month_dir / "PUBLISHED.lock").is_file():
+        if os.path.lexists(month_dir / "PUBLISHED.lock"):
             emit_alert(alerts_path, "OVERWRITE_REFUSED", month, "Month locked while run was in progress")
             return 3
 

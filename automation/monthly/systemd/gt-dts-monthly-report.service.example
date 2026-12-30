@@ -31,5 +31,7 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 ReadWritePaths=/var/lib/dg-dts-monthly/archive /var/lib/dg-dts-monthly/alerts
+# Mode-0600 env file persisting DG_DTS_DOMAIN_HASH_KEY (and optional DG_DTS_ALERT_WEBHOOK_URL/SECRET)
+EnvironmentFile=-/etc/dg-dts-monthly/monthly.env
 WorkingDirectory=/var/lib/dg-dts-monthly
 ExecStart=/usr/bin/python3 -B /opt/dg-dts-monthly/monthly_orchestrator.py --mode scan --month auto --prev-month auto --registry /var/lib/dg-dts-monthly/registry.json --base-dir /var/lib/dg-dts-monthly/cohorts --runner-dir /opt/dg-dts-monthly/runner --archive-root /var/lib/dg-dts-monthly/archive --alerts-log /var/lib/dg-dts-monthly/alerts/alerts.jsonl
