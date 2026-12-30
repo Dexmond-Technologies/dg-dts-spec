@@ -5,6 +5,7 @@
 
 ## Summary
 Dexmond Technologies Ltd has published **DG-DTS v1.0-draft** alongside a cross-language, zero-telemetry conformance suite verified across **both Node.js and clean-room Python 3.12 (`22/22` byte-identical JSON receipts)**:
+- IETF Datatracker (`draft-secchi-dg-dts-00`, Individual Submission): https://datatracker.ietf.org/doc/draft-secchi-dg-dts/
 - Open specification repository (CC-BY-4.0 / Apache-2.0): https://github.com/Dexmond-Technologies/dg-dts-spec
 - Specification & XML v3: https://dexmond.com/dg-dts-framework.html#open-standard-kit
 - Conformance vectors (`SHA-256 = 95869f2dfa5343104c760419241ca3d27c29c50ee8e30b2ba502ffd50430e381`)

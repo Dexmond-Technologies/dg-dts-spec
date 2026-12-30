@@ -5,6 +5,7 @@
 
 ## Purpose
 Provide EU financial and cybersecurity resilience specialists with a transparent, machine-readable crosswalk linking 26 testable DNSSEC operational controls to existing technical standards and supporting-evidence expectations:
+- IETF Datatracker (`draft-secchi-dg-dts-00`, Individual Submission — working draft, not an RFC): https://datatracker.ietf.org/doc/draft-secchi-dg-dts/
 - Open specification repository (CC-BY-4.0 / Apache-2.0): https://github.com/Dexmond-Technologies/dg-dts-spec
 - Crosswalk JSON (all 26 controls marked `supporting_evidence_only: true, establishes_compliance: false`): https://dexmond.com/standards/dg-dts/REGULATORY-CROSSWALK.json
 - Technical baseline: `RFC 9364` (BCP 237), `RFC 9904` (Nov 2025), `RFC 9905` (Nov 2025), `RFC 9906` (Nov 2025), `RFC 9615` (Jul 2024), `NIST SP 800-81 Rev. 3` (final 19 Mar 2026), `ISO/IEC 27001:2022` Annex A (`A.5.3, A.5.9, A.8.3, A.8.15, A.8.16, A.8.20, A.8.21, A.8.24, A.8.32`).

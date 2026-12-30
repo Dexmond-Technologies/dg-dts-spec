@@ -31,14 +31,18 @@ jobs:
           ]:
               json.loads(pathlib.Path(p).read_text(encoding='utf-8'))
               print('JSON_OK', p)
-          root = ET.parse('draft/draft-dexmond-dns-trust-standard-00.xml').getroot()
-          assert root.tag == 'rfc' and root.attrib['version'] == '3'
-          assert root.find('./front/seriesInfo') is None
-          refs = {r.attrib['anchor'] for r in root.findall('.//reference')}
-          xrefs = {x.attrib['target'] for x in root.findall('.//xref')}
-          assert not (refs - xrefs), f'Unused refs: {refs - xrefs}'
-          assert not (xrefs - refs), f'Missing refs: {xrefs - refs}'
-          print('XML_RFC7991_OK refs=', len(refs), 'xrefs=', len(xrefs))
+          for xml_file in [
+              'draft/draft-secchi-dg-dts-00.xml',
+              'draft/draft-dexmond-dns-trust-standard-00.xml',
+          ]:
+              root = ET.parse(xml_file).getroot()
+              assert root.tag == 'rfc' and root.attrib['version'] == '3'
+              assert root.find('./front/seriesInfo') is None
+              refs = {r.attrib['anchor'] for r in root.findall('.//reference')}
+              xrefs = {x.attrib['target'] for x in root.findall('.//xref')}
+              assert not (refs - xrefs), f'{xml_file} Unused refs: {refs - xrefs}'
+              assert not (xrefs - refs), f'{xml_file} Missing refs: {xrefs - refs}'
+              print('XML_RFC7991_OK', xml_file, 'refs=', len(refs), 'xrefs=', len(xrefs))
           print('VECTORS_SHA256=', hashlib.sha256(pathlib.Path('conformance/vectors.json').read_bytes()).hexdigest())
           "
           python3 -B reference/python/dg_dts_verifier.py \

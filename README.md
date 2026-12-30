@@ -12,7 +12,8 @@ Binary "DNSSEC enabled/disabled" reporting hides signed-but-broken zones (`SERVF
 ## Repository Layout
 | Path | Contents |
 |---|---|
-| `draft/draft-dexmond-dns-trust-standard-00.{md,xml,txt,html}` | RFC-style Markdown, `xml2rfc 3.35.0` v3 XML, and cleanly rendered `.txt`/`.html` (`LINES_OVER_72=0`, `NOT YET SUBMITTED` to IETF Datatracker) |
+| `draft/draft-secchi-dg-dts-00.{xml,txt}` | **Posted IETF Internet-Draft** (`Individual Submission`, Informational, `2026-12-30`) — `https://datatracker.ietf.org/doc/draft-secchi-dg-dts/` (working draft for review, NOT an RFC or IETF consensus document) |
+| `draft/draft-dexmond-dns-trust-standard-00.{md,xml,txt,html}` | Pre-submission staging snapshot retained for reference (superseded by posted `draft-secchi-dg-dts-00`) |
 | `schema/dg-dts-assessment.schema.json` | JSON Schema Draft 2020-12 locking `isRegulatoryCertification: false` |
 | `conformance/vectors.json` | 22 deterministic RFC 2606 `.example` vectors (`SHA-256: 95869f2d...e381`) |
 | `conformance/check_conformance.mjs` | Zero-dependency Node.js conformance runner + Draft 2020-12 validator (local CLI only) |
@@ -41,4 +42,5 @@ DNSSEC provides **origin authentication and data integrity** for DNS answers. It
 
 ## Public Hub & Corrections
 - Live hub: https://dexmond.com/dg-dts-framework.html
+- Posted IETF Internet-Draft (`-00`, Individual Submission): https://datatracker.ietf.org/doc/draft-secchi-dg-dts/
 - Corrections & disputes: https://dexmond.com/dnssec-dispute.html · `support@dexmond.com`

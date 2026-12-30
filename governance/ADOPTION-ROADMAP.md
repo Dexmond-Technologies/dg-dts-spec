@@ -6,7 +6,7 @@
 An actual global standard cannot be declared by marketing copy. Standards such as DNSSEC (`RFC 9364`), DMARC (`RFC 7489`), `security.txt` (`RFC 9116`), SLSA, and OpenSSF Scorecard earned global adoption through five disciplined tracks:
 
 ## Track 1 — IETF Submission Track (Informational / Independent Submission)
-- **Artifact ready:** `draft-dexmond-dns-trust-standard-00.{md,xml}` (`xml2rfc` v3 format, `RFC 2119`/`8174` keywords, `RFC 9904`/`9905`/`9906`/`9615` aligned, RFC 7991 org-author & `<xref>` clean).
+- **Posted:** **`draft-secchi-dg-dts-00`** (2026-12-30, Individual Submission, Informational) at **`https://datatracker.ietf.org/doc/draft-secchi-dg-dts/`** (note: working Internet-Draft for discussion — **not** an RFC, IETF consensus document, or official standard).
 - **Remaining steps (owner approval required before uploading):**
   1. Run `xml2rfc --v3 --text --html draft-dexmond-dns-trust-standard-00.xml` in an environment with `xml2rfc` installed to verify zero schema errors/warnings (`idnits` clean).
   2. Upload to `https://datatracker.ietf.org/submit/` targeting **Independent Submission Stream** (Informational) or request technical discussion on the `dnsop@ietf.org` mailing list *as a draft seeking review* (never imply WG adoption).
@@ -44,5 +44,5 @@ An actual global standard cannot be declared by marketing copy. Standards such a
 | M2: Offline Conformance Suite (`22/22` passing) | `check_conformance.mjs` (full Draft 2020-12 check) + `node:test` green | **COMPLETE (audit-fixed)** |
 | M3: Public `dexmond.com/standards/dg-dts/` Download Hub | All artifacts HTTP `200`, `RFC 8624` drift removed live | **Next step (website PR)** |
 | M4: Public Standalone Spec Repo (`dg-dts-spec`) | Clean repo live with CC-BY-4.0 / Apache-2.0 + CI | **COMPLETE (public)** |
-| M5: `xml2rfc` + IETF Datatracker `-00` Submission | `xml2rfc 3.35.0` clean (`LINES_OVER_72=0`); live Datatracker URL | Ready for human upload |
+| M5: `xml2rfc` + IETF Datatracker `-00` Submission | `draft-secchi-dg-dts-00` **Posted** `2026-12-30` (`https://datatracker.ietf.org/doc/draft-secchi-dg-dts/`, Individual Submission, Informational) | **COMPLETE (posted)** |
 | M6: ≥2 Independent Implementations + Peer Review Log | External PRs/reports logged in public disposition table | Not started |

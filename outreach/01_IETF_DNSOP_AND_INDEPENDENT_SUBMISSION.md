@@ -1,17 +1,17 @@
 # Draft Review Request — IETF `dnsop` / Independent Submission Discussion
 
 **Status:** **DRAFT ONLY — NOT SENT** (outbound email disabled; owner approval required).  
-**Suggested Subject:** `Seeking technical review: draft-dexmond-dns-trust-standard-00 (DNSSEC assurance & conformance vectors)`
+**Suggested Subject:** `Seeking technical review: draft-secchi-dg-dts-00 (DNSSEC assurance & conformance vectors)`
 
 ---
 
 Hello DNSOP reviewers,
 
-We have published an independent draft specification, **DG-DTS v1.0-draft** (`draft-dexmond-dns-trust-standard-00`), seeking technical critique from DNS protocol engineers and operators:
+We have posted an independent Internet-Draft, **DG-DTS v1.0-draft** (**`draft-secchi-dg-dts-00`**), seeking technical critique from DNS protocol engineers and operators:
 
+- **IETF Datatracker:** https://datatracker.ietf.org/doc/draft-secchi-dg-dts/
 - Open specification repository (CC-BY-4.0 / Apache-2.0): https://github.com/Dexmond-Technologies/dg-dts-spec
-- Draft (Markdown & `xml2rfc 3.35.0` v3 clean render): https://dexmond.com/standards/dg-dts/draft-dexmond-dns-trust-standard-00.md
-- XML source: https://dexmond.com/standards/dg-dts/draft-dexmond-dns-trust-standard-00.xml
+- XML source & rendered text (`xml2rfc 3.35.0`): https://dexmond.com/standards/dg-dts/draft-secchi-dg-dts-00.xml
 - JSON Schema (Draft 2020-12): https://dexmond.com/standards/dg-dts/dg-dts-assessment.schema.json
 - 22 deterministic conformance vectors (`RFC 2606 .example`, SHA-256 `95869f2d...e381`): https://dexmond.com/standards/dg-dts/vectors.json
 - Offline checker (zero telemetry): https://dexmond.com/standards/dg-dts/check_conformance.mjs

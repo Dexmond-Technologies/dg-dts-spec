@@ -1,7 +1,9 @@
-# IETF Datatracker Submission Checklist (`draft-dexmond-dns-trust-standard-00`)
+# IETF Datatracker Submission Status (`draft-secchi-dg-dts-00`)
 
-**Status:** **NOT YET SUBMITTED** — requires explicit owner authorization prior to uploading.  
-**Target Stream:** Independent Submission Stream (Informational) — *not* claiming Working Group adoption.
+**Status:** **POSTED (`2026-12-30`)** — Individual Submission Stream (Informational)  
+**Public URL:** `https://datatracker.ietf.org/doc/draft-secchi-dg-dts/`  
+**Submission check:** Passed (`xml2rfc 3.35.0`, `LINES_OVER_72=0`, `idnits 2.17.1` `0 errors, 0 flaws`).  
+**Honest boundary:** An Internet-Draft is a working document published for discussion and peer review — **not** an RFC, IETF consensus document, official standard, or certification.
 
 ## Pre-Submission Verification Steps
 1. **`xml2rfc` v3 render (`PASSED` 2026-12-30, `xml2rfc 3.35.0` in an isolated Python 3.12 venv):**
