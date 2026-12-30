@@ -1,0 +1,12 @@
+[Unit]
+Description=Run DG-DTS Monthly Global DNS Trust Report on the 1st of every month at 05:20 UTC
+
+[Timer]
+OnCalendar=*-*-01 05:20:00 UTC
+Persistent=true
+AccuracySec=5min
+RandomizedDelaySec=0
+Unit=gt-dts-monthly-report.service
+
+[Install]
+WantedBy=timers.target

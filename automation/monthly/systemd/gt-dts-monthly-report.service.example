@@ -1,0 +1,17 @@
+[Unit]
+Description=DG-DTS Monthly Global DNS Trust Report Orchestrator (EXAMPLE TEMPLATE — disabled until reviewed & approved)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Nice=19
+IOSchedulingClass=idle
+CPUQuota=100%
+MemoryMax=1000M
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/dg-dts-monthly/archive /var/lib/dg-dts-monthly/alerts.jsonl
+WorkingDirectory=/var/lib/dg-dts-monthly
+ExecStart=/usr/bin/python3 -B /opt/dg-dts-monthly/monthly_orchestrator.py --mode scan --month auto --prev-month auto --registry /var/lib/dg-dts-monthly/registry.json --base-dir /var/lib/dg-dts-monthly/cohorts --runner-dir /opt/dg-dts-monthly/runner --archive-root /var/lib/dg-dts-monthly/archive --alerts-log /var/lib/dg-dts-monthly/alerts.jsonl
