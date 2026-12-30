@@ -1,16 +1,19 @@
 # DG-DTS Live Authoritative DNSSEC Testbed & Zero-Trust Wire Verification Spec
 
 **Date:** 2026-12-31  
-**Status:** Reference Testbed Blueprint (complements `reference/python/wire_chain_verifier.py` — closes `F07` AD-bit blind trust).
+**Status:** Reference Testbed Blueprint (complements `reference/python/wire_chain_verifier.py` — closes `F07` AD-bit blind trust for apex zone chains).
 
 ## 1. Why a Self-Owned Testbed + Wire-Level Verifier Matter
 Banks cannot verify an independent DNSSEC checker using only synthetic JSON files or trusting a resolver's `AD=1` flag. Two mechanisms establish mathematical credibility:
 
 1. **Zero-Trust Wire Verifier (`reference/python/wire_chain_verifier.py`):**
-   - Queries untrusted transports with **`CD=1` (Checking Disabled)** and **never reads `AD`**.
+   - Queries pinned DoH endpoints (`cloudflare-dns.com/dns-query`, `dns.google/resolve`, no redirects, no proxies, strict `TC=0` & RCODE `0/3` checks) with **`CD=1` (Checking Disabled)** and **never reads `AD`**.
+   - Binds every `DS → DNSKEY` link by **exact constant-time digest equality** (never by 16-bit `keyTag` alone — immune to key-tag collision spoofing).
    - Verifies every link cryptographically from pinned IANA Root Trust Anchors (`KSK-2017` tag `20326` + `KSK-2024` tag `38696`) down to the target RRset (`DS → DNSKEY → RRSIG(DNSKEY) → RRSIG(DS) → RRSIG(RRset)`).
    - Supports offline `--bundle` mode for air-gapped auditor reproduction.
-   - **Honest current limitation:** Does not yet verify RFC 5155 `NSEC`/`NSEC3` authenticated denial of existence on unsigned delegations — absent `DS` without verified denial is reported explicitly as `UNSIGNED_UNPROVEN_DENIAL`.
+   - **Honest current limitations:**
+     - Does **not** yet verify RFC 5155 `NSEC`/`NSEC3` authenticated denial of existence: absent `DS` returns `UNSIGNED_UNPROVEN_DENIAL`, and wildcard expansion returns `WIRE_VALIDATED_WILDCARD_UNPROVEN_DENIAL` (`closestEncloserProofVerified: false`).
+     - Live `--zone` fetch assumes delegated apex zones (non-apex zone-cut discovery is queued for follow-up).
 
 2. **Controlled Authoritative Testbed Zone Matrix (Self-Owned Dedicated Test Domain):**
    Deploy one isolated test subdomain per scenario (never touching production domains or third-party banks):
@@ -29,9 +32,9 @@ Banks cannot verify an independent DNSSEC checker using only synthetic JSON file
 | `future-rrsig.<test-zone>` | Valid chain, `RRSIG` inception in the future | `WIRE_BOGUS` | `SIGNED_BROKEN` |
 | `revoked-ksk.<test-zone>` | `DNSKEY` with `REVOKE` bit (`0x0080`) set | `WIRE_BOGUS` | `SIGNED_BROKEN` |
 | `alg5-legacy.<test-zone>` | Alg 5 (`RSASHA1`) — RFC 9905 deprecated | `WIRE_VALIDATED_DEPRECATED_ALG` | `SIGNED_VALIDATED` (blocks `LEVEL_4`) |
-| `sha1-ds.<test-zone>` | Valid chain, `DS` digest type `1` (SHA-1) | `WIRE_VALIDATED` (flagged) | `SIGNED_VALIDATED` (blocks `LEVEL_4`) |
+| `sha1-ds.<test-zone>` | Valid chain, `DS` digest type `1` (SHA-1) | `WIRE_VALIDATED_DEPRECATED_ALG` (`deprecatedSha1Ds: true`) | `SIGNED_VALIDATED` (blocks `LEVEL_4`) |
 | `nsec3-optout.<test-zone>` | `NSEC3` Opt-Out (`0x01`) + unsigned child | `UNSIGNED_UNPROVEN_DENIAL` | `UNSIGNED` |
-| `wildcard.<test-zone>` | Signed wildcard (`*.wildcard.<test-zone>`) | `WIRE_VALIDATED` | `SIGNED_VALIDATED` |
+| `wildcard.<test-zone>` | Delegated zone serving signed wildcard (`*.wildcard.<test-zone>` -> query `probe.wildcard.<test-zone>`) | `WIRE_VALIDATED_WILDCARD_UNPROVEN_DENIAL` (`closestEncloserProofVerified: false`) | `SIGNED_VALIDATED` |
 
 ## 2. Independent Cross-Check Protocol
-Every release of `wire_chain_verifier.py` must be cross-checked against **≥2 independent validating implementations** (e.g., BIND `delv`, Unbound `unbound-host`, Knot `kdig`) on both the synthetic test suite and well-known public reference zones (`iana.org`, `ietf.org`, `dnssec-failed.org`).
+Every release of `wire_chain_verifier.py` must be cross-checked against **≥2 independent validating implementations** (e.g., BIND `delv`, Unbound `unbound-host`, Knot `kdig`) on frozen real-world/RFC known-answer bundles and well-known public reference zones (`iana.org`, `ietf.org`, `cloudflare.com`, `dnssec-failed.org`).

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-DG-DTS Zero-Trust Wire-Level DNSSEC Chain-of-Trust Verifier (Closes F07).
+DG-DTS Zero-Trust Wire-Level DNSSEC Chain-of-Trust Verifier (Hardened per W01-W07).
 
 Independently verifies Root -> TLD -> ... -> Target Zone DNSSEC chains directly
 from raw wire/presentation RRsets and RRSIG signatures, anchored strictly to
@@ -8,22 +8,16 @@ pinned IANA Root Trust Anchors (KSK-2017 tag 20326 + KSK-2024 tag 38696).
 
 CRITICAL SECURITY PROPERTIES:
 - NEVER reads or trusts any upstream resolver's AD (Authenticated Data) bit!
-- Sets CD=1 (Checking Disabled) when fetching live RRsets over DoH/UDP so raw
-  records & signatures are retrieved and verified locally from scratch.
-- Supports offline air-gapped verification from a saved JSON evidence bundle
-  (--bundle), enabling any bank auditor to reproduce the exact verdict offline.
-- Verifies RFC 4034 §6.2 canonical RRset wire ordering, RFC 4034 §3.1.8.1
-  wildcard owner substitution, RRSIG inception/expiration windows, signerName,
-  DNSKEY flags (ZONE=0x0100, non-REVOKE=0x0080, protocol=3), DS <-> DNSKEY
-  SHA-256/384 digest matching (constant-time), and asymmetric signatures across:
-    Alg 5/7 (RSASHA1 / NSEC3-SHA1, flagged deprecated per RFC 9905),
-    Alg 8 (RSASHA256), Alg 10 (RSASHA512),
-    Alg 13 (ECDSAP256SHA256), Alg 14 (ECDSAP384SHA384),
-    Alg 15 (ED25519), Alg 16 (ED448).
-- Honest limits: Does NOT yet verify RFC 5155 NSEC3/NSEC authenticated denial
-  of existence on unsigned delegations — absence of DS without verified NSEC/NSEC3
-  denial is reported explicitly as UNSIGNED_UNPROVEN_DENIAL (never blindly trusted
-  as proven insecure against an on-path stripper unless denial is verified).
+- Sets CD=1 (Checking Disabled) when fetching live RRsets over pinned DoH endpoints
+  (no redirects, strict scheme/host/path/port/query/fragment allowlist, Status & TC checks).
+- Binds DS -> DNSKEY trust strictly by exact cryptographic digest equality (constant-time),
+  NEVER by 16-bit keyTag alone (prevents W01 key-tag collision bypass!).
+- Supports offline air-gapped verification from a saved JSON evidence bundle (--bundle).
+- Reports deprecated RFC 9905 algorithms (5, 7), SHA-1 DS (digestType 1), GOST/unknown DS,
+  and unverified wildcard closest-encloser denial explicitly — never hides caveats.
+- Honest limits: Does NOT yet verify RFC 5155 NSEC/NSEC3 authenticated denial of existence
+  (unsigned delegations -> UNSIGNED_UNPROVEN_DENIAL; wildcard expansion ->
+  WIRE_VALIDATED_WILDCARD_UNPROVEN_DENIAL).
 
 Requires optional dependencies: dnspython (>=2.4) and cryptography (>=41).
 Core stdlib-only reference scripts (dg_dts_verifier.py, dnssec_crypto_ref.py)
@@ -38,6 +32,7 @@ import hashlib
 import hmac
 import json
 import pathlib
+import re
 import ssl
 import struct
 import sys
@@ -56,7 +51,6 @@ try:
     import dns.rdata
     import dns.rdataclass
     import dns.rdatatype
-    import dns.rrset
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, padding, rsa, utils
@@ -74,8 +68,33 @@ IANA_ROOT_ANCHORS_DS: tuple[str, ...] = (
 
 SUPPORTED_VERIFY_ALGS = frozenset({5, 7, 8, 10, 13, 14, 15, 16})
 DEPRECATED_RFC9905_ALGS = frozenset({5, 7})
+P256_ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+P384_ORDER = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973
+MIN_RSA_BITS = 1024
+MAX_RSA_BITS = 4096
+MAX_RSA_EXP = (1 << 33) - 1
+
+ALLOWED_DOH_ENDPOINTS = frozenset({
+    ("cloudflare-dns.com", "/dns-query"),
+    ("dns.google", "/resolve"),
+})
 DEFAULT_DOH_URL = "https://cloudflare-dns.com/dns-query"
 MAX_DOH_BYTES = 262144
+_WS_SPLIT_RE = re.compile(r"\s+")
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        return None
+
+
+def _bundle_sha256(bundle: Any) -> str:
+    try:
+        return hashlib.sha256(
+            json.dumps(bundle, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+        ).hexdigest()
+    except (TypeError, ValueError):
+        return ""
 
 
 def _canonical_zone(name: str) -> str:
@@ -85,15 +104,15 @@ def _canonical_zone(name: str) -> str:
 
 def _count_labels_rfc4034(dns_name: dns.name.Name) -> int:
     """RFC 4034 §3.1.3 label count excluding root empty label and leading '*'."""
-    labels = list(dns_name.labels[:-1])  # drop root b''
+    labels = list(dns_name.labels[:-1])
     if labels and labels[0] == b"*":
         labels = labels[1:]
     return len(labels)
 
 
-def _dnskey_to_public_key(alg: int, pk_bytes: bytes) -> Any:
+def _dnskey_to_public_key(alg: int, pk_bytes: bytes) -> tuple[Any, bool]:
+    """Return (public_key, is_weak_rsa_under_2048)."""
     if alg in (5, 7, 8, 10):
-        # RFC 3110 RSA public key wire format
         if len(pk_bytes) < 3:
             raise ValueError("RSA DNSKEY too short")
         exp_len = pk_bytes[0]
@@ -107,29 +126,32 @@ def _dnskey_to_public_key(alg: int, pk_bytes: bytes) -> Any:
             raise ValueError("RSA DNSKEY exponent out of bounds")
         e = int.from_bytes(pk_bytes[off:off + exp_len], "big")
         n = int.from_bytes(pk_bytes[off + exp_len:], "big")
-        if e < 3 or (e & 1) == 0 or n.bit_length() < 512:
-            raise ValueError("RSA DNSKEY exponent/modulus invalid")
-        return rsa.RSAPublicNumbers(e, n).public_key()
+        nbits = n.bit_length()
+        if e < 3 or e > MAX_RSA_EXP or (e & 1) == 0:
+            raise ValueError("RSA DNSKEY exponent invalid")
+        if (n & 1) == 0 or nbits < MIN_RSA_BITS or nbits > MAX_RSA_BITS:
+            raise ValueError(f"RSA DNSKEY modulus bits out of policy bounds: {nbits}")
+        return rsa.RSAPublicNumbers(e, n).public_key(), nbits < 2048
     if alg == 13:
         if len(pk_bytes) != 64:
             raise ValueError("ECDSA P-256 DNSKEY must be 64 bytes")
         x = int.from_bytes(pk_bytes[:32], "big")
         y = int.from_bytes(pk_bytes[32:], "big")
-        return ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1()).public_key()
+        return ec.EllipticCurvePublicNumbers(x, y, ec.SECP256R1()).public_key(), False
     if alg == 14:
         if len(pk_bytes) != 96:
             raise ValueError("ECDSA P-384 DNSKEY must be 96 bytes")
         x = int.from_bytes(pk_bytes[:48], "big")
         y = int.from_bytes(pk_bytes[48:], "big")
-        return ec.EllipticCurvePublicNumbers(x, y, ec.SECP384R1()).public_key()
+        return ec.EllipticCurvePublicNumbers(x, y, ec.SECP384R1()).public_key(), False
     if alg == 15:
         if len(pk_bytes) != 32:
             raise ValueError("ED25519 DNSKEY must be 32 bytes")
-        return ed25519.Ed25519PublicKey.from_public_bytes(pk_bytes)
+        return ed25519.Ed25519PublicKey.from_public_bytes(pk_bytes), False
     if alg == 16:
         if len(pk_bytes) != 57:
             raise ValueError("ED448 DNSKEY must be 57 bytes")
-        return ed448.Ed448PublicKey.from_public_bytes(pk_bytes)
+        return ed448.Ed448PublicKey.from_public_bytes(pk_bytes), False
     raise ValueError(f"unsupported verification algorithm: {alg}")
 
 
@@ -149,6 +171,8 @@ def _verify_raw_signature(alg: int, pub_key: Any, sig_bytes: bytes, signed_data:
                 return False
             r = int.from_bytes(sig_bytes[:32], "big")
             s = int.from_bytes(sig_bytes[32:], "big")
+            if not (1 <= r < P256_ORDER and 1 <= s < P256_ORDER):
+                return False
             pub_key.verify(utils.encode_dss_signature(r, s), signed_data, ec.ECDSA(hashes.SHA256()))
             return True
         if alg == 14:
@@ -156,6 +180,8 @@ def _verify_raw_signature(alg: int, pub_key: Any, sig_bytes: bytes, signed_data:
                 return False
             r = int.from_bytes(sig_bytes[:48], "big")
             s = int.from_bytes(sig_bytes[48:], "big")
+            if not (1 <= r < P384_ORDER and 1 <= s < P384_ORDER):
+                return False
             pub_key.verify(utils.encode_dss_signature(r, s), signed_data, ec.ECDSA(hashes.SHA384()))
             return True
         if alg == 15:
@@ -179,10 +205,12 @@ def build_rrsig_signed_data(
     rdata_texts: list[str],
     rrsig_rdata_text: str,
 ) -> tuple[bytes, dict[str, Any]]:
-    """Construct exact RFC 4034 §3.1.8.1 / §6.2 canonical signed octets."""
+    """Construct exact RFC 4034 §3.1.3 / §3.1.8.1 / §6.2 / §6.3 canonical signed octets."""
     owner_name = dns.name.from_text(_canonical_zone(owner_fqdn))
     rdtype = dns.rdatatype.from_text(rrtype_str.upper())
-    rrsig_rd = dns.rdata.from_text(dns.rdataclass.IN, dns.rdatatype.RRSIG, rrsig_rdata_text, origin=dns.name.root, relativize=False)
+    rrsig_rd = dns.rdata.from_text(
+        dns.rdataclass.IN, dns.rdatatype.RRSIG, rrsig_rdata_text, origin=dns.name.root, relativize=False
+    )
     if rrsig_rd.type_covered != rdtype:
         raise ValueError(f"RRSIG type_covered {rrsig_rd.type_covered} != {rdtype}")
 
@@ -190,14 +218,13 @@ def build_rrsig_signed_data(
     if rrsig_rd.labels > owner_labels:
         raise ValueError(f"RRSIG labels ({rrsig_rd.labels}) > owner labels ({owner_labels})")
 
-    # RFC 4034 §3.1.8.1 wildcard owner reconstruction when labels < owner_labels
-    if rrsig_rd.labels < owner_labels:
+    wildcard_expanded = rrsig_rd.labels < owner_labels
+    if wildcard_expanded:
         tail = owner_name.labels[-(rrsig_rd.labels + 1):]
         canon_owner = dns.name.Name((b"*",) + tuple(lb.lower() for lb in tail))
     else:
         canon_owner = owner_name.canonicalize()
 
-    # RRSIG RDATA header without signature field
     hdr = struct.pack(
         "!HBBIIIH",
         int(rrsig_rd.type_covered),
@@ -209,7 +236,6 @@ def build_rrsig_signed_data(
         int(rrsig_rd.key_tag),
     ) + rrsig_rd.signer.canonicalize().to_wire()
 
-    # Canonicalize & sort RDATA wire representations (RFC 4034 §6.3)
     rr_wires: list[bytes] = []
     for txt in rdata_texts:
         rd = dns.rdata.from_text(dns.rdataclass.IN, rdtype, txt, origin=dns.name.root, relativize=False)
@@ -236,6 +262,7 @@ def build_rrsig_signed_data(
         "keyTag": int(rrsig_rd.key_tag),
         "signerName": _canonical_zone(rrsig_rd.signer.to_text()),
         "signature": bytes(rrsig_rd.signature),
+        "wildcardExpanded": wildcard_expanded,
     }
     return b"".join(parts), meta
 
@@ -248,8 +275,6 @@ def verify_rrset_with_dnskeys(
     trusted_dnskeys: list[dict[str, Any]],
     expected_signer_zone: str,
     now_epoch: int,
-    *,
-    require_ksk: bool = False,
 ) -> dict[str, Any]:
     """Cryptographically verify an RRset against already-trusted DNSKEY records."""
     want_signer = _canonical_zone(expected_signer_zone)
@@ -268,7 +293,7 @@ def verify_rrset_with_dnskeys(
         if meta["signerName"] != want_signer:
             attempts.append({"ok": False, "keyTag": meta["keyTag"], "reason": "signer_mismatch"})
             continue
-        if meta["inception"] > meta["expiration"]:
+        if meta["inception"] >= meta["expiration"]:
             attempts.append({"ok": False, "keyTag": meta["keyTag"], "reason": "invalid_window"})
             continue
         if meta["expiration"] <= now_epoch:
@@ -285,15 +310,12 @@ def verify_rrset_with_dnskeys(
         for dk in trusted_dnskeys:
             if not dk.get("isZoneKey") or dk.get("isRevoked") or dk.get("protocol") != 3:
                 continue
-            if require_ksk and not dk.get("isSep"):
-                # RFC 4035 allows CSK/ZSK signing DNSKEY in edge cases; track preference via caller fallback if needed
-                continue
             if dk.get("keyTag") != meta["keyTag"] or dk.get("algorithm") != alg:
                 continue
             matched_key = True
             try:
                 pk_bytes = base64.b64decode(dk["publicKeyBase64"], validate=True)
-                pub_key = _dnskey_to_public_key(alg, pk_bytes)
+                pub_key, weak_rsa = _dnskey_to_public_key(alg, pk_bytes)
             except Exception as exc:
                 attempts.append({"ok": False, "keyTag": meta["keyTag"], "alg": alg, "reason": f"pubkey_error:{type(exc).__name__}"})
                 continue
@@ -304,6 +326,10 @@ def verify_rrset_with_dnskeys(
                     "keyTag": meta["keyTag"],
                     "algorithm": alg,
                     "deprecatedRfc9905": alg in DEPRECATED_RFC9905_ALGS,
+                    "weakRsaUnder2048": weak_rsa,
+                    "signedBySep": bool(dk.get("isSep")),
+                    "wildcardExpanded": bool(meta["wildcardExpanded"]),
+                    "closestEncloserProofVerified": False if meta["wildcardExpanded"] else None,
                     "signerName": meta["signerName"],
                     "inception": meta["inception"],
                     "expiration": meta["expiration"],
@@ -326,48 +352,89 @@ def _zone_ancestry(target_zone: str) -> list[str]:
     return chain
 
 
+def _match_exact_anchored_dnskeys(zone: str, ds_records: list[dict[str, Any]], dnskeys: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """W01 fix: match strictly by exact constant-time DS digest equality (NEVER by keyTag alone!)."""
+    anchored: list[dict[str, Any]] = []
+    seen_wire: set[bytes] = set()
+    for ds_rec in ds_records:
+        dt = ds_rec.get("digestType")
+        raw_digest = ds_rec.get("digest")
+        meta = cr.DS_DIGEST_TYPES.get(dt) if type(dt) is int else None
+        if not meta or not meta.get("hash_alg") or not isinstance(raw_digest, str):
+            continue
+        want_digest = raw_digest.upper()
+        for dk in dnskeys:
+            if not dk.get("isZoneKey") or dk.get("isRevoked") or dk.get("protocol") != 3:
+                continue
+            if type(dk.get("keyTag")) is not int or type(dk.get("algorithm")) is not int:
+                continue
+            if dk["keyTag"] != ds_rec.get("keyTag") or dk["algorithm"] != ds_rec.get("algorithm"):
+                continue
+            wire = dk.get("rdataWire")
+            if not isinstance(wire, (bytes, bytearray)):
+                continue
+            computed = cr.compute_ds_digest(zone, dk, dt)
+            if hmac.compare_digest(computed, want_digest):
+                wb = bytes(wire)
+                if wb not in seen_wire:
+                    seen_wire.add(wb)
+                    anchored.append(dk)
+    return anchored
+
+
+def _fail_result(verdict: str, reason: str, bundle_sha: str, links: list[dict[str, Any]], extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "verdict": verdict,
+        "reason": reason,
+        "wireRrsigVerified": False,
+        "resolverAdBitIgnored": True,
+        "bundleSha256": bundle_sha,
+        "isRegulatoryCertification": False,
+        "links": links,
+    }
+    if extra:
+        out.update(extra)
+    return out
+
+
 def verify_chain_bundle(
     bundle: dict[str, Any],
     *,
     root_anchors_ds: tuple[str, ...] = IANA_ROOT_ANCHORS_DS,
     now_epoch: int | None = None,
 ) -> dict[str, Any]:
-    """Verify a complete offline chain bundle from pinned Root Trust Anchors down to target RRset.
-
-    Bundle shape:
-      {
-        "targetZone": "iana.org.",
-        "targetRRType": "SOA",
-        "zones": {
-          ".": {"dnskeys": [...], "dnskeyRrsigs": [...], "dsForChild": {"org.": {"ds": [...], "dsRrsigs": [...]}}},
-          "org.": {...},
-          "iana.org.": {"dnskeys": [...], "dnskeyRrsigs": [...], "targetRecords": [...], "targetRrsigs": [...]}
-        }
-      }
-    """
+    """Verify a complete offline chain bundle from pinned Root Trust Anchors down to target RRset."""
     if now_epoch is None:
         now_epoch = int(datetime.datetime.now(tz=datetime.timezone.utc).timestamp())
-    target_zone = _canonical_zone(bundle["targetZone"])
+    bundle_sha = _bundle_sha256(bundle)
+    if not isinstance(bundle, dict) or not isinstance(bundle.get("targetZone"), str):
+        return _fail_result("WIRE_INCONCLUSIVE", "invalid_bundle", bundle_sha, [])
     target_rrtype = str(bundle.get("targetRRType") or "SOA").upper()
-    zones_data = bundle.get("zones") or {}
+    if target_rrtype in ("DS", "RRSIG"):
+        return _fail_result("WIRE_INCONCLUSIVE", f"unsupported_target_rrtype:{target_rrtype}", bundle_sha, [])
+    try:
+        target_zone = _canonical_zone(bundle["targetZone"])
+    except ValueError:
+        return _fail_result("WIRE_INCONCLUSIVE", "invalid_target_zone", bundle_sha, [])
+
+    zones_data = bundle.get("zones")
+    if not isinstance(zones_data, dict):
+        return _fail_result("WIRE_INCONCLUSIVE", "missing_zones_map", bundle_sha, [])
+
     chain = _zone_ancestry(target_zone)
     parsed_anchors = [cr.parse_ds_rdata(a) for a in root_anchors_ds]
 
     links: list[dict[str, Any]] = []
-    deprecated_seen = False
+    deprecated_algs_seen = False
+    deprecated_sha1_ds_seen = False
+    unsupported_ds_digests: list[int] = []
+    weak_rsa_seen = False
     current_trusted_keys: list[dict[str, Any]] = []
 
     for idx, zone in enumerate(chain):
         zdata = zones_data.get(zone)
         if not isinstance(zdata, dict):
-            return {
-                "verdict": "WIRE_INCONCLUSIVE",
-                "reason": f"missing_zone_data:{zone}",
-                "wireRrsigVerified": False,
-                "resolverAdBitIgnored": True,
-                "isRegulatoryCertification": False,
-                "links": links,
-            }
+            return _fail_result("WIRE_INCONCLUSIVE", f"missing_zone_data:{zone}", bundle_sha, links)
         raw_dks = zdata.get("dnskeys") or []
         dk_rrsigs = zdata.get("dnskeyRrsigs") or []
         parsed_dks: list[dict[str, Any]] = []
@@ -375,82 +442,68 @@ def verify_chain_bundle(
             try:
                 parsed_dks.append(cr.parse_dnskey_rdata(s))
             except ValueError:
-                continue
+                return _fail_result("WIRE_BOGUS", f"malformed_dnskey:{zone}", bundle_sha, links)
 
-        # 1. Anchor verification (Root TA for '.', parent RRSIG-verified DS for child zones)
         if zone == ".":
             parent_ds_list = parsed_anchors
             ds_sig_ok = True
             ds_sig_meta: dict[str, Any] = {"reason": "pinned_root_trust_anchor"}
         else:
             parent_zone = chain[idx - 1]
-            child_ds_obj = (zones_data.get(parent_zone) or {}).get("dsForChild", {}).get(zone) or {}
+            parent_data = zones_data.get(parent_zone) or {}
+            ds_for_child = parent_data.get("dsForChild") if isinstance(parent_data.get("dsForChild"), dict) else {}
+            child_ds_obj = ds_for_child.get(zone) if isinstance(ds_for_child.get(zone), dict) else {}
             raw_ds_list = child_ds_obj.get("ds") or []
             ds_rrsigs = child_ds_obj.get("dsRrsigs") or []
             if not raw_ds_list:
-                return {
-                    "verdict": "UNSIGNED_UNPROVEN_DENIAL",
-                    "reason": f"no_ds_at_{parent_zone}_for_{zone}",
-                    "wireRrsigVerified": False,
-                    "authenticatedDenialVerified": False,
-                    "resolverAdBitIgnored": True,
-                    "isRegulatoryCertification": False,
-                    "links": links,
-                }
-            # Verify parent RRSIG(DS) using parent's ALREADY verified DNSKEYs
+                return _fail_result(
+                    "UNSIGNED_UNPROVEN_DENIAL",
+                    f"no_ds_at_{parent_zone}_for_{zone}",
+                    bundle_sha,
+                    links,
+                    {"authenticatedDenialVerified": False},
+                )
             ds_ver = verify_rrset_with_dnskeys(zone, "DS", raw_ds_list, ds_rrsigs, current_trusted_keys, parent_zone, now_epoch)
             if not ds_ver["verified"]:
                 links.append({"zone": zone, "stage": "parent_ds_rrsig", "ok": False, "detail": ds_ver})
-                return {
-                    "verdict": "WIRE_BOGUS",
-                    "reason": f"parent_ds_rrsig_failed:{zone}",
-                    "wireRrsigVerified": False,
-                    "resolverAdBitIgnored": True,
-                    "isRegulatoryCertification": False,
-                    "links": links,
-                }
-            deprecated_seen = deprecated_seen or bool(ds_ver.get("deprecatedRfc9905"))
+                return _fail_result("WIRE_BOGUS", f"parent_ds_rrsig_failed:{zone}", bundle_sha, links)
+            deprecated_algs_seen = deprecated_algs_seen or bool(ds_ver.get("deprecatedRfc9905"))
+            weak_rsa_seen = weak_rsa_seen or bool(ds_ver.get("weakRsaUnder2048"))
             parent_ds_list = []
             for ds_txt in raw_ds_list:
                 try:
-                    parent_ds_list.append(cr.parse_ds_rdata(ds_txt))
+                    parsed_ds = cr.parse_ds_rdata(ds_txt)
+                    parent_ds_list.append(parsed_ds)
+                    if parsed_ds["digestType"] == 1:
+                        deprecated_sha1_ds_seen = True
+                    elif parsed_ds["digestType"] not in (2, 4):
+                        unsupported_ds_digests.append(parsed_ds["digestType"])
                 except ValueError:
-                    continue
+                    return _fail_result("WIRE_BOGUS", f"malformed_ds:{zone}", bundle_sha, links)
             ds_sig_ok = True
             ds_sig_meta = ds_ver
 
-        # 2. Match DS <-> active non-revoked DNSKEY(s)
-        anchored_keys: list[dict[str, Any]] = []
-        for ds_rec in parent_ds_list:
-            m = cr.match_ds_to_dnskeys(zone, ds_rec, parsed_dks)
-            if m["matched"]:
-                for k in parsed_dks:
-                    if k["keyTag"] == m["matchedKeyTag"] and k not in anchored_keys:
-                        anchored_keys.append(k)
+        # W01 FIX: strictly bind anchored keys via constant-time digest equality (never keyTag alone!)
+        anchored_keys = _match_exact_anchored_dnskeys(zone, parent_ds_list, parsed_dks)
         if not anchored_keys:
+            only_unsupported = bool(parent_ds_list) and all(
+                (cr.DS_DIGEST_TYPES.get(d["digestType"]) or {}).get("hash_alg") is None for d in parent_ds_list
+            )
             links.append({"zone": zone, "stage": "ds_dnskey_match", "ok": False})
-            return {
-                "verdict": "WIRE_BOGUS",
-                "reason": f"ds_dnskey_mismatch:{zone}",
-                "wireRrsigVerified": False,
-                "resolverAdBitIgnored": True,
-                "isRegulatoryCertification": False,
-                "links": links,
-            }
+            return _fail_result(
+                "WIRE_INCONCLUSIVE" if only_unsupported else "WIRE_BOGUS",
+                f"unsupported_ds_digest_only:{zone}" if only_unsupported else f"ds_dnskey_mismatch:{zone}",
+                bundle_sha,
+                links,
+                {"unsupportedDsDigests": sorted(set(unsupported_ds_digests))},
+            )
 
-        # 3. Verify DNSKEY RRset self-signature using anchored KSK(s) (prefer SEP KSK, allow CSK/any anchored)
         dk_ver = verify_rrset_with_dnskeys(zone, "DNSKEY", raw_dks, dk_rrsigs, anchored_keys, zone, now_epoch)
         if not dk_ver["verified"]:
             links.append({"zone": zone, "stage": "dnskey_rrsig", "ok": False, "detail": dk_ver})
-            return {
-                "verdict": "WIRE_BOGUS",
-                "reason": f"dnskey_rrsig_failed:{zone}",
-                "wireRrsigVerified": False,
-                "resolverAdBitIgnored": True,
-                "isRegulatoryCertification": False,
-                "links": links,
-            }
-        deprecated_seen = deprecated_seen or bool(dk_ver.get("deprecatedRfc9905"))
+            return _fail_result("WIRE_BOGUS", f"dnskey_rrsig_failed:{zone}", bundle_sha, links)
+        deprecated_algs_seen = deprecated_algs_seen or bool(dk_ver.get("deprecatedRfc9905"))
+        weak_rsa_seen = weak_rsa_seen or bool(dk_ver.get("weakRsaUnder2048"))
         current_trusted_keys = [k for k in parsed_dks if k["isZoneKey"] and not k["isRevoked"] and k["protocol"] == 3]
         links.append({
             "zone": zone,
@@ -460,34 +513,42 @@ def verify_chain_bundle(
             "anchoredKeyTags": sorted(k["keyTag"] for k in anchored_keys),
             "dnskeySigKeyTag": dk_ver["keyTag"],
             "dnskeySigAlg": dk_ver["algorithm"],
+            "signedBySep": dk_ver["signedBySep"],
             "dnskeyRrsigExpiration": dk_ver["expiration"],
         })
 
-    # 4. Verify target zone RRset (e.g. SOA) using verified target DNSKEYs
     tgt = zones_data[target_zone]
     tgt_recs = tgt.get("targetRecords") or []
     tgt_sigs = tgt.get("targetRrsigs") or []
     tgt_ver = verify_rrset_with_dnskeys(target_zone, target_rrtype, tgt_recs, tgt_sigs, current_trusted_keys, target_zone, now_epoch)
     if not tgt_ver["verified"]:
         links.append({"zone": target_zone, "stage": f"target_{target_rrtype}_rrsig", "ok": False, "detail": tgt_ver})
-        return {
-            "verdict": "WIRE_BOGUS",
-            "reason": f"target_rrsig_failed:{target_rrtype}",
-            "wireRrsigVerified": False,
-            "resolverAdBitIgnored": True,
-            "isRegulatoryCertification": False,
-            "links": links,
-        }
-    deprecated_seen = deprecated_seen or bool(tgt_ver.get("deprecatedRfc9905"))
-    bundle_sha = hashlib.sha256(json.dumps(bundle, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+        return _fail_result("WIRE_BOGUS", f"target_rrsig_failed:{target_rrtype}", bundle_sha, links)
+
+    deprecated_algs_seen = deprecated_algs_seen or bool(tgt_ver.get("deprecatedRfc9905"))
+    weak_rsa_seen = weak_rsa_seen or bool(tgt_ver.get("weakRsaUnder2048"))
+    wildcard_expanded = bool(tgt_ver.get("wildcardExpanded"))
+
+    if wildcard_expanded:
+        verdict = "WIRE_VALIDATED_WILDCARD_UNPROVEN_DENIAL"
+    elif deprecated_algs_seen or deprecated_sha1_ds_seen or weak_rsa_seen:
+        verdict = "WIRE_VALIDATED_DEPRECATED_ALG"
+    else:
+        verdict = "WIRE_VALIDATED"
+
     return {
-        "verdict": "WIRE_VALIDATED_DEPRECATED_ALG" if deprecated_seen else "WIRE_VALIDATED",
+        "verdict": verdict,
         "reason": "ok",
         "targetZone": target_zone,
         "targetRRType": target_rrtype,
         "wireRrsigVerified": True,
         "resolverAdBitIgnored": True,
-        "deprecatedRfc9905": deprecated_seen,
+        "deprecatedRfc9905": deprecated_algs_seen,
+        "deprecatedSha1Ds": deprecated_sha1_ds_seen,
+        "unsupportedDsDigests": sorted(set(unsupported_ds_digests)),
+        "weakRsaUnder2048": weak_rsa_seen,
+        "wildcardExpanded": wildcard_expanded,
+        "closestEncloserProofVerified": False if wildcard_expanded else None,
         "rootAnchorKeyTags": [cr.parse_ds_rdata(a)["keyTag"] for a in root_anchors_ds],
         "targetSigKeyTag": tgt_ver["keyTag"],
         "targetSigAlg": tgt_ver["algorithm"],
@@ -498,30 +559,60 @@ def verify_chain_bundle(
     }
 
 
-def _doh_json_cd1(doh_url: str, name: str, rrtype: str) -> dict[str, Any]:
+def _validate_doh_url(doh_url: str) -> str:
     parsed = urllib.parse.urlparse(doh_url)
-    if parsed.scheme != "https" or parsed.hostname not in ("cloudflare-dns.com", "dns.google"):
+    if (
+        parsed.scheme != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.port not in (None, 443)
+        or parsed.query != ""
+        or parsed.fragment != ""
+        or (parsed.hostname, parsed.path) not in ALLOWED_DOH_ENDPOINTS
+    ):
         raise ValueError(f"disallowed DoH endpoint: {doh_url}")
+    return f"https://{parsed.hostname}{parsed.path}"
+
+
+def _doh_json_cd1(doh_url: str, name: str, rrtype: str) -> dict[str, Any]:
+    clean_url = _validate_doh_url(doh_url)
     qs = urllib.parse.urlencode({"name": name, "type": rrtype, "do": "1", "cd": "1"})
-    req = urllib.request.Request(f"{doh_url}?{qs}", headers={"Accept": "application/dns-json", "User-Agent": "DG-DTS-WireVerifier/1.0"})
+    req = urllib.request.Request(f"{clean_url}?{qs}", headers={"Accept": "application/dns-json", "User-Agent": "DG-DTS-WireVerifier/1.1"})
     ctx = ssl.create_default_context()
-    with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ctx),
+        _NoRedirectHandler(),
+    )
+    with opener.open(req, timeout=8) as resp:
+        if resp.status != 200:
+            raise ValueError(f"DoH HTTP {resp.status}")
         raw = resp.read(MAX_DOH_BYTES + 1)
     if len(raw) > MAX_DOH_BYTES:
         raise ValueError("DoH response exceeded cap")
-    return json.loads(raw.decode("utf-8"))
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("DoH JSON response is not an object")
+    if data.get("TC") is True:
+        raise ValueError("DoH response truncated (TC=1)")
+    status = data.get("Status")
+    if type(status) is not int or status not in (0, 3):
+        raise ValueError(f"DoH DNS RCODE failure: {status}")
+    return data
 
 
 def _extract_typed(resp: dict[str, Any], expected_owner: str, want_type: int) -> list[str]:
     want = _canonical_zone(expected_owner)
+    answers = resp.get("Answer")
+    if not isinstance(answers, list):
+        return []
     out: list[str] = []
-    for rr in resp.get("Answer") or []:
+    for rr in answers:
         if not isinstance(rr, dict) or type(rr.get("type")) is not int or rr.get("type") != want_type:
             continue
         rname = rr.get("name")
         if not isinstance(rname, str):
             continue
-        # Cloudflare DoH JSON represents the root zone '.' as empty string "".
         if rname == "" and want == ".":
             pass
         else:
@@ -539,14 +630,16 @@ def _extract_typed(resp: dict[str, Any], expected_owner: str, want_type: int) ->
 def _extract_rrsigs(resp: dict[str, Any], expected_owner: str, type_covered: str) -> list[str]:
     want = _canonical_zone(expected_owner)
     want_cov = type_covered.upper()
+    answers = resp.get("Answer")
+    if not isinstance(answers, list):
+        return []
     out: list[str] = []
-    for rr in resp.get("Answer") or []:
+    for rr in answers:
         if not isinstance(rr, dict) or type(rr.get("type")) is not int or rr.get("type") != 46:
             continue
         rname = rr.get("name")
         if not isinstance(rname, str):
             continue
-        # Cloudflare DoH JSON represents the root zone '.' as empty string "".
         if rname == "" and want == ".":
             pass
         else:
@@ -556,13 +649,18 @@ def _extract_rrsigs(resp: dict[str, Any], expected_owner: str, type_covered: str
             except ValueError:
                 continue
         data = rr.get("data")
-        if isinstance(data, str) and data.strip().upper().startswith(want_cov + " "):
-            out.append(data.strip())
+        if isinstance(data, str):
+            toks = _WS_SPLIT_RE.split(data.strip(), maxsplit=1)
+            if toks and toks[0].upper() == want_cov:
+                out.append(data.strip())
     return out
 
 
 def fetch_chain_bundle_live(target_zone: str, target_rrtype: str = "SOA", doh_url: str = DEFAULT_DOH_URL) -> dict[str, Any]:
-    """Fetch untrusted raw RRsets + RRSIGs with CD=1 (AD bit intentionally never read!)."""
+    """Fetch untrusted raw RRsets + RRSIGs with CD=1 for apex zones (AD bit intentionally never read!)."""
+    tgt_type = target_rrtype.upper()
+    if tgt_type in ("DS", "RRSIG"):
+        raise ValueError(f"unsupported target_rrtype: {tgt_type}")
     chain = _zone_ancestry(target_zone)
     tgt_fqdn = _canonical_zone(target_zone)
     zones: dict[str, Any] = {}
@@ -581,30 +679,39 @@ def fetch_chain_bundle_live(target_zone: str, target_rrtype: str = "SOA", doh_ur
                 "dsRrsigs": _extract_rrsigs(ds_resp, child, "DS"),
             }
         if zone == tgt_fqdn:
-            t_code = int(dns.rdatatype.from_text(target_rrtype.upper()))
-            t_resp = _doh_json_cd1(doh_url, zone, target_rrtype.upper())
+            t_code = int(dns.rdatatype.from_text(tgt_type))
+            t_resp = _doh_json_cd1(doh_url, zone, tgt_type)
             entry["targetRecords"] = _extract_typed(t_resp, zone, t_code)
-            entry["targetRrsigs"] = _extract_rrsigs(t_resp, zone, target_rrtype.upper())
+            entry["targetRrsigs"] = _extract_rrsigs(t_resp, zone, tgt_type)
         zones[zone] = entry
-    return {"targetZone": tgt_fqdn, "targetRRType": target_rrtype.upper(), "zones": zones}
+    return {"targetZone": tgt_fqdn, "targetRRType": tgt_type, "zones": zones}
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="DG-DTS zero-trust wire-level DNSSEC chain-of-trust verifier")
     ap.add_argument("--bundle", type=pathlib.Path, help="Verify an offline JSON chain bundle (zero network)")
-    ap.add_argument("--zone", help="Live-fetch chain with CD=1 from allowlisted DoH and verify locally")
+    ap.add_argument("--zone", help="Live-fetch chain with CD=1 from allowlisted DoH and verify locally (apex zones)")
     ap.add_argument("--rrtype", default="SOA")
     ap.add_argument("--doh", default=DEFAULT_DOH_URL)
+    ap.add_argument("--allow-deprecated", action="store_true", help="Exit 0 on WIRE_VALIDATED_DEPRECATED_ALG")
     args = ap.parse_args()
     if bool(args.bundle) == bool(args.zone):
         ap.error("Specify exactly one of --bundle or --zone")
-    if args.bundle:
-        bundle = json.loads(args.bundle.read_text(encoding="utf-8"))
-    else:
-        bundle = fetch_chain_bundle_live(args.zone, args.rrtype, args.doh)
+    try:
+        if args.bundle:
+            bundle = json.loads(args.bundle.read_text(encoding="utf-8"))
+        else:
+            bundle = fetch_chain_bundle_live(args.zone, args.rrtype, args.doh)
+    except Exception as exc:
+        print(json.dumps({"verdict": "WIRE_INCONCLUSIVE", "reason": f"fetch_or_load_error:{type(exc).__name__}", "wireRrsigVerified": False, "isRegulatoryCertification": False}, indent=2))
+        return 2
     res = verify_chain_bundle(bundle)
     print(json.dumps(res, indent=2, sort_keys=True))
-    return 0 if res["wireRrsigVerified"] else 1
+    if res["verdict"] == "WIRE_VALIDATED":
+        return 0
+    if args.allow_deprecated and res["verdict"] == "WIRE_VALIDATED_DEPRECATED_ALG":
+        return 0
+    return 1
 
 
 if __name__ == "__main__":
