@@ -2,10 +2,10 @@
 
 
 
-Network Working Group              Dexmond Technologies Ltd (CRO 821095)
-Internet-Draft                                          29 December 2026
-Intended status: Informational                                          
-Expires: 2 July 2027
+Network Working Group                                          M. Secchi
+Internet-Draft                     Dexmond Technologies Ltd (CRO 821095)
+Intended status: Informational                          30 December 2026
+Expires: 3 July 2027
 
 
  Dexmond Global DNS Trust Standard (DG-DTS): A Measurable Framework for
@@ -44,7 +44,7 @@ Status of This Memo
    time.  It is inappropriate to use Internet-Drafts as reference
    material or to cite them other than as "work in progress."
 
-   This Internet-Draft will expire on 2 July 2027.
+   This Internet-Draft will expire on 3 July 2027.
 
 Copyright Notice
 
@@ -53,7 +53,7 @@ Copyright Notice
 
 
 
-                           Expires 2 July 2027                  [Page 1]
+Secchi                     Expires 3 July 2027                  [Page 1]
 
 Internet-Draft              DG-DTS v1.0-draft              December 2026
 
@@ -109,7 +109,7 @@ Table of Contents
 
 
 
-                           Expires 2 July 2027                  [Page 2]
+Secchi                     Expires 3 July 2027                  [Page 2]
 
 Internet-Draft              DG-DTS v1.0-draft              December 2026
 
@@ -165,7 +165,7 @@ Internet-Draft              DG-DTS v1.0-draft              December 2026
 
 
 
-                           Expires 2 July 2027                  [Page 3]
+Secchi                     Expires 3 July 2027                  [Page 3]
 
 Internet-Draft              DG-DTS v1.0-draft              December 2026
 
@@ -221,7 +221,7 @@ Internet-Draft              DG-DTS v1.0-draft              December 2026
 
 
 
-                           Expires 2 July 2027                  [Page 4]
+Secchi                     Expires 3 July 2027                  [Page 4]
 
 Internet-Draft              DG-DTS v1.0-draft              December 2026
 
@@ -277,7 +277,7 @@ Internet-Draft              DG-DTS v1.0-draft              December 2026
 
 
 
-                           Expires 2 July 2027                  [Page 5]
+Secchi                     Expires 3 July 2027                  [Page 5]
 
 Internet-Draft              DG-DTS v1.0-draft              December 2026
 
@@ -333,7 +333,7 @@ Internet-Draft              DG-DTS v1.0-draft              December 2026
 
 
 
-                           Expires 2 July 2027                  [Page 6]
+Secchi                     Expires 3 July 2027                  [Page 6]
 
 Internet-Draft              DG-DTS v1.0-draft              December 2026
 
@@ -389,7 +389,7 @@ Internet-Draft              DG-DTS v1.0-draft              December 2026
 
 
 
-                           Expires 2 July 2027                  [Page 7]
+Secchi                     Expires 3 July 2027                  [Page 7]
 
 Internet-Draft              DG-DTS v1.0-draft              December 2026
 
@@ -445,7 +445,7 @@ Internet-Draft              DG-DTS v1.0-draft              December 2026
 
 
 
-                           Expires 2 July 2027                  [Page 8]
+Secchi                     Expires 3 July 2027                  [Page 8]
 
 Internet-Draft              DG-DTS v1.0-draft              December 2026
 
@@ -501,19 +501,20 @@ Internet-Draft              DG-DTS v1.0-draft              December 2026
 
 
 
-                           Expires 2 July 2027                  [Page 9]
+Secchi                     Expires 3 July 2027                  [Page 9]
 
 Internet-Draft              DG-DTS v1.0-draft              December 2026
 
 
 Author's Address
 
+   Mirko Secchi
    Dexmond Technologies Ltd (CRO 821095)
    Dunlough, Trim
    Co. Meath
    C15 V009
    Ireland
-   Email: support@dexmond.com
+   Email: secchimirko@dexmond.com
    URI:   https://dexmond.com/dg-dts-framework.html
 
 
@@ -556,5 +557,4 @@ Author's Address
 
 
 
-
-                           Expires 2 July 2027                 [Page 10]
+Secchi                     Expires 3 July 2027                 [Page 10]

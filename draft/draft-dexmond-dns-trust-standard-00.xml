@@ -12,7 +12,7 @@
     <title abbrev="DG-DTS v1.0-draft">
       Dexmond Global DNS Trust Standard (DG-DTS): A Measurable Framework for DNSSEC Deployment, Validation, and Operational Assurance
     </title>
-    <author>
+    <author initials="M." surname="Secchi" fullname="Mirko Secchi">
       <organization>Dexmond Technologies Ltd (CRO 821095)</organization>
       <address>
         <postal>
@@ -21,11 +21,11 @@
           <code>C15 V009</code>
           <country>IE</country>
         </postal>
-        <email>support@dexmond.com</email>
+        <email>secchimirko@dexmond.com</email>
         <uri>https://dexmond.com/dg-dts-framework.html</uri>
       </address>
     </author>
-    <date year="2026" month="December" day="29"/>
+    <date year="2026" month="December" day="30"/>
     <area>Security</area>
     <keyword>DNSSEC</keyword>
     <keyword>Assurance</keyword>

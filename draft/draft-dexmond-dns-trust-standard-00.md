@@ -4,9 +4,9 @@
 **Stream:** Informational / Independent Submission Track (NOT YET SUBMITTED to IETF Datatracker)  
 **Intended Status:** Proposed Open Technical Framework (Working Draft v1.0-draft)  
 **Expires:** 2 July 2027  
-**Author:** Dexmond Technologies Ltd (CRO 821095), Dunlough, Trim, Co. Meath, C15 V009, Ireland  
-**Contact:** `support@dexmond.com`  
-**Date:** 29 December 2026  
+**Author:** Mirko Secchi, Dexmond Technologies Ltd (CRO 821095), Dunlough, Trim, Co. Meath, C15 V009, Ireland  
+**Contact:** `secchimirko@dexmond.com`  
+**Date:** 30 December 2026  
 
 ---
 
