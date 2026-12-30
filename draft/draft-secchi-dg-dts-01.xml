@@ -1,0 +1,304 @@
+<?xml version="1.0" encoding="utf-8"?>
+<rfc xmlns:xi="http://www.w3.org/2001/XInclude"
+     version="3"
+     docName="draft-secchi-dg-dts-01"
+     ipr="trust200902"
+     category="info"
+     submissionType="independent"
+     tocInclude="true"
+     sortRefs="true"
+     symRefs="true">
+  <front>
+    <title abbrev="DG-DTS v1.0-draft">
+      Dexmond Global DNS Trust Standard (DG-DTS): A Measurable Framework for DNSSEC Deployment, Validation, and Operational Assurance
+    </title>
+    <author initials="M." surname="Secchi" fullname="Mirko Secchi">
+      <organization>Dexmond Technologies Ltd (CRO 821095)</organization>
+      <address>
+        <postal>
+          <street>Dunlough, Trim</street>
+          <region>Co. Meath</region>
+          <code>C15 V009</code>
+          <country>IE</country>
+        </postal>
+        <email>secchimirko@dexmond.com</email>
+        <uri>https://dexmond.com/dg-dts-framework.html</uri>
+      </address>
+    </author>
+    <date year="2026" month="December" day="30"/>
+    <area>Security</area>
+    <keyword>DNSSEC</keyword>
+    <keyword>Assurance</keyword>
+    <keyword>Benchmark</keyword>
+    <keyword>Conformance</keyword>
+    <abstract>
+      <t>
+        This document specifies DG-DTS v1.0-draft (Dexmond Global DNS Trust Standard),
+        a vendor-neutral, evidence-based technical and operational framework for measuring,
+        validating, and reporting DNSSEC deployment and operational assurance. DG-DTS
+        separates authoritative zone signing from recursive validation, separates publicly
+        observable technical controls from attested organizational governance controls,
+        enforces deterministic anti-gaming score caps, and defines six progressive
+        assurance levels (LEVEL_0 through LEVEL_5).
+      </t>
+      <t>
+        This document is an independent draft proposal published for external peer review.
+        It is not an IETF consensus document, is not an officially recognized industry
+        standard or accreditation, and does not constitute regulatory certification or
+        compliance.
+      </t>
+    </abstract>
+  </front>
+  <middle>
+    <section anchor="intro">
+      <name>Introduction and Scope Boundaries</name>
+      <t>
+        DNSSEC (<xref target="RFC9364"/>, BCP 237) provides cryptographic origin authentication
+        and data integrity for DNS answers. Binary "enabled/disabled" reporting obscures broken
+        chains of trust, unsigned parent delegations with active child keys, and unverified
+        governance maturity. DG-DTS defines 12 control domains encompassing 26 testable controls
+        across Domain A (publicly observable technical controls) and Domain B (attested
+        governance controls), five rolled-up scores, hard anti-gaming caps, and a standalone
+        22-vector conformance suite.
+      </t>
+      <t>
+        DNSSEC provides origin authentication and data integrity for DNS answers only.
+        It does not encrypt DNS queries or responses (use DoT, DoH, or DoQ) and does not
+        protect against DDoS, registrar account compromise, or application-layer attacks.
+      </t>
+    </section>
+
+    <section anchor="req-lang">
+      <name>Requirements Language</name>
+      <t>
+        The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT", "SHOULD",
+        "SHOULD NOT", "RECOMMENDED", "NOT RECOMMENDED", "MAY", and "OPTIONAL" in this
+        document are to be interpreted as described in BCP 14 (<xref target="RFC2119"/>,
+        <xref target="RFC8174"/>) when, and only when, they appear in all capitals, as shown here.
+      </t>
+    </section>
+
+    <section anchor="attribution">
+      <name>Asset Attribution Rules</name>
+      <t>
+        Implementations MUST classify each assessed zone into exactly one category:
+        OWNED, CONTROLLED, DELEGATED, or THIRD_PARTY_MANAGED. THIRD_PARTY_MANAGED zones
+        (SaaS, CDN, vendor-owned domains) MUST be excluded from primary OWNED coverage
+        ratios. Unattested governance controls MUST remain null rather than estimated.
+      </t>
+    </section>
+
+    <section anchor="controls">
+      <name>Normative Control Requirements</name>
+      <section anchor="domain-a">
+        <name>Domain A: Publicly Observable Technical Controls</name>
+        <ul>
+          <li>DG-DTS-DEP-01: Critical OWNED/CONTROLLED zones MUST publish DNSKEY and matching parent DS (<xref target="RFC4033"/>, <xref target="RFC4034"/>, <xref target="RFC4035"/>, <xref target="RFC9364"/>).</li>
+          <li>DG-DTS-DEP-02: Validating status MUST require AD=1 on at least two independent validating resolvers (<xref target="RFC9364"/>, <xref target="NIST-SP-800-81r3"/>).</li>
+          <li>DG-DTS-DEP-03: Signed zones MUST provide valid NSEC/NSEC3 authenticated denial of existence with bounded iterations (<xref target="RFC4034"/>, <xref target="RFC5155"/>, <xref target="RFC9276"/>).</li>
+          <li>DG-DTS-CRY-01: Algorithms MUST be evaluated against the live IANA DNSSEC Algorithm Numbers registry per <xref target="RFC9904"/> (which obsoletes <xref target="RFC8624"/>). SHA-1 signature algorithms are deprecated per <xref target="RFC9905"/> and ECC-GOST (algorithm 12) is deprecated per <xref target="RFC9906"/>; neither may satisfy LEVEL_4. RSASHA512 (algorithm 10) is NOT RECOMMENDED for signing. Unregistered or unknown algorithms MUST fail closed and block LEVEL_4.</li>
+          <li>DG-DTS-CRY-02: Parent DS SHOULD use SHA-256 (type 2) or SHA-384 (type 4). SHA-1 DS (type 1, <xref target="RFC9905"/>), GOST DS (type 3, <xref target="RFC9906"/>), and unknown digest types MUST NOT satisfy LEVEL_4.</li>
+          <li>DG-DTS-CRY-03: Zones SHOULD maintain KSK/ZSK separation or CSK policy and honor <xref target="RFC5011"/> revocation flags (<xref target="RFC6781"/>).</li>
+          <li>DG-DTS-SIG-01: Expired, future-inception, or non-positive-window RRSIG records MUST classify as SIGNED_BROKEN (<xref target="RFC4035"/>).</li>
+          <li>DG-DTS-SIG-02: Remaining RRSIG validity margin SHOULD be tracked relative to signer window and left null if unobserved (<xref target="RFC6781"/>, <xref target="NIST-SP-800-81r3"/>).</li>
+          <li>DG-DTS-DEL-01: At least one parent DS MUST match an active child DNSKEY digest; orphan DS without DNSKEY MUST classify as SIGNED_BROKEN; stale extra DS records SHOULD be flagged (<xref target="RFC4034"/>, <xref target="RFC7583"/>).</li>
+          <li>DG-DTS-DEL-02: CDS/CDNSKEY bootstrapping and rollover signaling MAY be evaluated per <xref target="RFC9615"/>, <xref target="RFC7344"/>, and <xref target="RFC8078"/>.</li>
+          <li>DG-DTS-RES-01: Zones SHOULD operate at least two diverse authoritative nameservers with consistent NS/SOA records (<xref target="RFC9364"/>, <xref target="NIST-SP-800-81r3"/>).</li>
+          <li>DG-DTS-RES-02: CAA validation under CD=0 SHOULD succeed to prevent DNSSEC-induced TLS renewal failures (<xref target="RFC8659"/>).</li>
+          <li>DG-DTS-VAL-01: Authoritative signing and recursive validation (CD=0 vs. CD=1) MUST be recorded separately (<xref target="RFC9364"/>, <xref target="NIST-SP-800-81r3"/>).</li>
+        </ul>
+      </section>
+      <section anchor="domain-b">
+        <name>Domain B: Attested Governance Controls</name>
+        <t>Domain B controls MUST NOT be inferred from public DNS responses alone:</t>
+        <ul>
+          <li>DG-DTS-GOV-01: Verified domain ownership or authorization MUST precede continuous monitoring or mutation.</li>
+          <li>DG-DTS-GOV-02: Continuous monitoring MUST run at a criticality-appropriate cadence (<xref target="NIST-SP-800-81r3"/>).</li>
+          <li>DG-DTS-GOV-03: Historical DNSSEC state SHOULD be retained in an append-only store (<xref target="RFC6841"/>).</li>
+          <li>DG-DTS-INC-01: Authenticated alerting (e.g., HMAC-SHA256 webhooks, SIEM, SOC) MUST be active for LEVEL_3+.</li>
+          <li>DG-DTS-INC-02: A dated incident escalation playbook covering SERVFAIL and TLS-renewal outages MUST be attested for LEVEL_4+.</li>
+          <li>DG-DTS-INC-03: A documented rollback plan MUST exist prior to any production DS, DNSKEY, or delegation modification (<xref target="RFC6781"/>, <xref target="RFC7583"/>).</li>
+          <li>DG-DTS-CHG-01: Tooling MUST operate read-only by default and MUST NOT silently mutate DS, DNSKEY, or delegation records (<xref target="RFC6841"/>).</li>
+          <li>DG-DTS-CHG-02: Production DS/key edits MUST enforce two-person approval (requester != approver) for LEVEL_4+.</li>
+          <li>DG-DTS-CHG-03: Key rollovers SHOULD follow <xref target="RFC7583"/> timing and dual-DS overlap documented in a practice statement (<xref target="RFC6841"/>).</li>
+          <li>DG-DTS-AUD-01: Assessment and remediation receipts SHOULD be cryptographically signed (reference supports Ed25519 + ML-DSA-65).</li>
+          <li>DG-DTS-AUD-02: Audit trails MUST be tamper-evident (SHA-256 hash chain) with secrets redacted prior to hashing.</li>
+          <li>DG-DTS-AUD-03: Multi-tenant platforms MUST enforce tenant isolation, RBAC, verified identity, and MFA.</li>
+          <li>DG-DTS-AUD-04: LEVEL_5 MUST require an unexpired independent external audit attestation asserting independentFromDexmond: true with a 64-hex SHA-256 evidence digest. Production verifiers MUST cryptographically verify the external auditor signature; metadata validation alone is insufficient.</li>
+        </ul>
+      </section>
+    </section>
+
+    <section anchor="scoring">
+      <name>Scoring Caps and Progressive Assurance Levels</name>
+      <t>Conforming implementations MUST enforce all anti-gaming caps:</t>
+      <ul>
+        <li>SIGNED_BROKEN (including orphan DS with zero DNSKEY or expired RRSIG): overallAssurance MUST be at most 20.</li>
+        <li>SIGNED_NOT_VALIDATING (DNSKEY without matching parent DS): overallAssurance MUST be at most 35.</li>
+        <li>UNSIGNED: overallAssurance MUST be 15, deploymentCoverage MUST be 0, and MUST NOT be labeled broken or vulnerable.</li>
+        <li>INDETERMINATE (resolver disagreement): overallAssurance MUST be at most 59; impossible resolver counts (validated &gt; checked) MUST fail closed at most 20.</li>
+        <li>Unattested governance: overallAssurance MUST be at most 85 and capped at LEVEL_2_DNSSEC_VALIDATED.</li>
+        <li>All levels (0 through 5) MUST emit isRegulatoryCertification: false.</li>
+      </ul>
+      <table anchor="levels-table">
+        <name>DG-DTS Progressive Assurance Levels (Non-Certification)</name>
+        <thead>
+          <tr><th>Level</th><th>Code</th><th>Entry Criteria</th></tr>
+        </thead>
+        <tbody>
+          <tr><td>0</td><td>LEVEL_0_UNASSESSED</td><td>No valid measurement, unreachable/NXDOMAIN, UNSIGNED zone (no DNSSEC deployed), or unresolved hold.</td></tr>
+          <tr><td>1</td><td>LEVEL_1_DNSSEC_OBSERVED</td><td>DNSKEY or DS observed, but multi-vantage validation requirements are not met (includes broken or half-signed zones).</td></tr>
+          <tr><td>2</td><td>LEVEL_2_DNSSEC_VALIDATED</td><td>AD=1 across &gt;= 2 independent validating resolvers, matched DS/DNSKEY, zero broken findings, overallAssurance &gt;= 60. Validating deprecated algorithms remain eligible for Level 2/3 with scoring penalties but are blocked from Level 4.</td></tr>
+          <tr><td>3</td><td>LEVEL_3_CONTINUOUSLY_MONITORED</td><td>LEVEL_2 + verified ownership + continuous monitoring + historical retention + active alerting.</td></tr>
+          <tr><td>4</td><td>LEVEL_4_OPERATIONALLY_ASSURED</td><td>LEVEL_3 + no deprecated or unknown DNSKEY algorithms or DS digests + &gt;= 2 NS + signatureLifecycle &gt;= 70 + two-person approval + rollback plan + attested playbook + immutable audit log + signed receipts + owned domainCoverage &gt;= 90 + overallAssurance &gt;= 80.</td></tr>
+          <tr><td>5</td><td>LEVEL_5_INDEPENDENTLY_VERIFIED</td><td>LEVEL_4 + valid unexpired independent external audit attestation (independentFromDexmond: true, valid SHA-256 evidence digest, signature verified at control-plane layer).</td></tr>
+        </tbody>
+      </table>
+    </section>
+
+    <section anchor="conformance">
+      <name>Independent Conformance Suite</name>
+      <t>
+        Machine-readable schema (dg-dts-assessment.schema.json, JSON Schema Draft 2020-12),
+        22 deterministic conformance test vectors (vectors.json), and a zero-dependency
+        offline verifier (check_conformance.mjs) accompany this draft at
+        https://dexmond.com/standards/dg-dts/.
+      </t>
+    </section>
+
+    <section anchor="security">
+      <name>Security Considerations</name>
+      <t>
+        Scanners MUST enforce bounded query rates, reject private/loopback/internal target
+        names (SSRF defense), cap DoH response sizes, redact secrets prior to audit hashing,
+        and fail closed when attestation signing configuration is malformed. Local conformance
+        runners accepting custom engine modules MUST NOT be exposed behind web APIs or untrusted
+        CI jobs. No implementation may perform unapproved automated DS, DNSKEY, or delegation changes.
+      </t>
+    </section>
+
+    <section anchor="privacy">
+      <name>Privacy Considerations</name>
+      <t>
+        Public DNSSEC checks examine publicly published infrastructure records only and do
+        not collect end-user browsing traffic or personal data. Named comparative reports
+        SHOULD exclude staff names, apply neutral dated language, maintain a fast correction
+        pathway, and provide advance notification prior to publication.
+      </t>
+    </section>
+
+    <section anchor="ops">
+      <name>Operational Impact Considerations</name>
+      <t>
+        Operators migrating zones toward DG-DTS-DEL-01 and DG-DTS-CRY-01 MUST account for TTL
+        propagation and caching during algorithm rollovers (<xref target="RFC7583"/>) and verify
+        CAA validation (<xref target="RFC8659"/>) before rotating keys so automated TLS renewals
+        are not disrupted. Transient single-resolver faults MUST be reported as an indeterminate
+        or inconclusive observation rather than misattributed as operator misconfiguration.
+      </t>
+    </section>
+
+    <section anchor="iana">
+      <name>IANA Considerations</name>
+      <t>
+        This document has no IANA actions and creates no new registries. DNSSEC algorithm
+        status defers to the IANA DNS Security Algorithm Numbers registry per <xref target="RFC9904"/>.
+      </t>
+    </section>
+  </middle>
+  <back>
+    <references>
+      <name>References</name>
+      <references>
+        <name>Normative References</name>
+        <reference anchor="RFC2119" target="https://www.rfc-editor.org/info/rfc2119">
+          <front><title>Key words for use in RFCs to Indicate Requirement Levels</title><author initials="S." surname="Bradner"/><date year="1997" month="March"/></front>
+          <seriesInfo name="BCP" value="14"/><seriesInfo name="RFC" value="2119"/>
+        </reference>
+        <reference anchor="RFC4033" target="https://www.rfc-editor.org/info/rfc4033">
+          <front><title>DNS Security Introduction and Requirements</title><author initials="R." surname="Arends"/><author initials="R." surname="Austein"/><author initials="M." surname="Larson"/><author initials="D." surname="Massey"/><author initials="S." surname="Rose"/><date year="2005" month="March"/></front>
+          <seriesInfo name="RFC" value="4033"/>
+        </reference>
+        <reference anchor="RFC4034" target="https://www.rfc-editor.org/info/rfc4034">
+          <front><title>Resource Records for the DNS Security Extensions</title><author initials="R." surname="Arends"/><author initials="R." surname="Austein"/><author initials="M." surname="Larson"/><author initials="D." surname="Massey"/><author initials="S." surname="Rose"/><date year="2005" month="March"/></front>
+          <seriesInfo name="RFC" value="4034"/>
+        </reference>
+        <reference anchor="RFC4035" target="https://www.rfc-editor.org/info/rfc4035">
+          <front><title>Protocol Modifications for the DNS Security Extensions</title><author initials="R." surname="Arends"/><author initials="R." surname="Austein"/><author initials="M." surname="Larson"/><author initials="D." surname="Massey"/><author initials="S." surname="Rose"/><date year="2005" month="March"/></front>
+          <seriesInfo name="RFC" value="4035"/>
+        </reference>
+        <reference anchor="RFC5155" target="https://www.rfc-editor.org/info/rfc5155">
+          <front><title>DNS Security (DNSSEC) Hashed Authenticated Denial of Existence</title><author initials="B." surname="Laurie"/><author initials="G." surname="Sisson"/><author initials="R." surname="Arends"/><author initials="D." surname="Blacka"/><date year="2008" month="March"/></front>
+          <seriesInfo name="RFC" value="5155"/>
+        </reference>
+        <reference anchor="RFC8174" target="https://www.rfc-editor.org/info/rfc8174">
+          <front><title>Ambiguity of Uppercase vs Lowercase in RFC 2119 Key Words</title><author initials="B." surname="Leiba"/><date year="2017" month="May"/></front>
+          <seriesInfo name="BCP" value="14"/><seriesInfo name="RFC" value="8174"/>
+        </reference>
+        <reference anchor="RFC9364" target="https://www.rfc-editor.org/info/rfc9364">
+          <front><title>DNS Security Extensions (DNSSEC)</title><author initials="P." surname="Hoffman"/><date year="2023" month="February"/></front>
+          <seriesInfo name="BCP" value="237"/><seriesInfo name="RFC" value="9364"/>
+        </reference>
+        <reference anchor="RFC9904" target="https://www.rfc-editor.org/info/rfc9904">
+          <front><title>DNSSEC Cryptographic Algorithm Recommendation Update Process</title><author initials="W." surname="Hardaker"/><author initials="W." surname="Kumari"/><date year="2025" month="November"/></front>
+          <seriesInfo name="RFC" value="9904"/>
+        </reference>
+        <reference anchor="RFC9905" target="https://www.rfc-editor.org/info/rfc9905">
+          <front><title>Deprecating the Use of SHA-1 in DNSSEC Signature Algorithms</title><author initials="W." surname="Hardaker"/><author initials="W." surname="Kumari"/><date year="2025" month="November"/></front>
+          <seriesInfo name="RFC" value="9905"/>
+        </reference>
+        <reference anchor="RFC9906" target="https://www.rfc-editor.org/info/rfc9906">
+          <front><title>Deprecate Usage of ECC-GOST within DNSSEC</title><author initials="W." surname="Hardaker"/><author initials="W." surname="Kumari"/><date year="2025" month="November"/></front>
+          <seriesInfo name="RFC" value="9906"/>
+        </reference>
+      </references>
+      <references>
+        <name>Informative References</name>
+        <reference anchor="RFC5011" target="https://www.rfc-editor.org/info/rfc5011">
+          <front><title>Automated Updates of DNS Security (DNSSEC) Trust Anchors</title><author initials="M." surname="StJohns"/><date year="2007" month="September"/></front>
+          <seriesInfo name="RFC" value="5011"/>
+        </reference>
+        <reference anchor="RFC6781" target="https://www.rfc-editor.org/info/rfc6781">
+          <front><title>DNSSEC Operational Practices, Version 2</title><author initials="O." surname="Kolkman"/><author initials="W." surname="Mekking"/><author initials="R." surname="Gieben"/><date year="2012" month="December"/></front>
+          <seriesInfo name="RFC" value="6781"/>
+        </reference>
+        <reference anchor="RFC6841" target="https://www.rfc-editor.org/info/rfc6841">
+          <front><title>A Framework for DNSSEC Policies and DNSSEC Practice Statements</title><author initials="F." surname="Ljunggren"/><author initials="A-M." surname="Eklund Lowinder"/><author initials="T." surname="Okubo"/><date year="2013" month="January"/></front>
+          <seriesInfo name="RFC" value="6841"/>
+        </reference>
+        <reference anchor="RFC7344" target="https://www.rfc-editor.org/info/rfc7344">
+          <front><title>Automating DNSSEC Delegation Trust Maintenance</title><author initials="W." surname="Kumari"/><author initials="O." surname="Gudmundsson"/><author initials="G." surname="Barwood"/><date year="2014" month="September"/></front>
+          <seriesInfo name="RFC" value="7344"/>
+        </reference>
+        <reference anchor="RFC7583" target="https://www.rfc-editor.org/info/rfc7583">
+          <front><title>DNSSEC Key Rollover Timing Considerations</title><author initials="S." surname="Morris"/><author initials="J." surname="Ihren"/><author initials="J." surname="Dickinson"/><author initials="W." surname="Mekking"/><date year="2015" month="October"/></front>
+          <seriesInfo name="RFC" value="7583"/>
+        </reference>
+        <reference anchor="RFC8078" target="https://www.rfc-editor.org/info/rfc8078">
+          <front><title>Managing DS Records from the Parent via CDS/CDNSKEY</title><author initials="O." surname="Gudmundsson"/><author initials="P." surname="Wouters"/><date year="2017" month="March"/></front>
+          <seriesInfo name="RFC" value="8078"/>
+        </reference>
+        <reference anchor="RFC8624" target="https://www.rfc-editor.org/info/rfc8624">
+          <front><title>Algorithm Implementation Requirements and Usage Guidance for DNSSEC</title><author initials="P." surname="Wouters"/><author initials="O." surname="Sury"/><date year="2019" month="June"/></front>
+          <seriesInfo name="RFC" value="8624"/>
+        </reference>
+        <reference anchor="RFC8659" target="https://www.rfc-editor.org/info/rfc8659">
+          <front><title>DNS Certification Authority Authorization (CAA) Resource Record</title><author initials="P." surname="Hallam-Baker"/><author initials="R." surname="Stradling"/><author initials="J." surname="Hoffman-Andrews"/><date year="2019" month="November"/></front>
+          <seriesInfo name="RFC" value="8659"/>
+        </reference>
+        <reference anchor="RFC9276" target="https://www.rfc-editor.org/info/rfc9276">
+          <front><title>Guidance for NSEC3 Parameter Settings</title><author initials="W." surname="Hardaker"/><author initials="V." surname="Dukhovni"/><date year="2022" month="August"/></front>
+          <seriesInfo name="BCP" value="236"/><seriesInfo name="RFC" value="9276"/>
+        </reference>
+        <reference anchor="RFC9615" target="https://www.rfc-editor.org/info/rfc9615">
+          <front><title>Automatic DNSSEC Bootstrapping Using Authenticated Signals from the Zone's Operator</title><author initials="P." surname="Thomassen"/><author initials="N." surname="Wisiol"/><date year="2024" month="July"/></front>
+          <seriesInfo name="RFC" value="9615"/>
+        </reference>
+        <reference anchor="NIST-SP-800-81r3" target="https://csrc.nist.gov/pubs/sp/800/81/r3/final">
+          <front><title>Secure Domain Name System (DNS) Deployment Guide</title><author initials="S." surname="Rose"/><author initials="C." surname="Liu"/><author initials="R." surname="Gibson"/><date year="2026" month="March" day="19"/></front>
+          <seriesInfo name="NIST SP" value="800-81 Rev. 3"/>
+        </reference>
+      </references>
+    </references>
+  </back>
+</rfc>
