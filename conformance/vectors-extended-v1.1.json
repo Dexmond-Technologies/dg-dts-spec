@@ -29,13 +29,15 @@
         "classification": "SIGNED_BROKEN",
         "assuranceLevelCode": "LEVEL_1_DNSSEC_OBSERVED",
         "assuranceLevel": 1,
+        "signatureLifecycleExact": 0,
+        "recursiveValidationState": "FAILED_BOGUS",
         "overallMax": 20,
         "isRegulatoryCertification": false
       }
     },
     {
       "id": "V24_RRSIG_EXPIRING_IMMINENT_BLOCKS_L4",
-      "description": "Imminent RRSIG expiry (<24h) blocks LEVEL_4 even with full governance.",
+      "description": "Imminent RRSIG expiry (<24h) sets signatureLifecycle=20, overall=88, and blocks LEVEL_4 even with full governance.",
       "input": {
         "checkReport": {
           "domain": "imminent.example",
@@ -65,12 +67,14 @@
         "classification": "SIGNED_VALIDATED",
         "assuranceLevelCode": "LEVEL_3_CONTINUOUSLY_MONITORED",
         "assuranceLevel": 3,
+        "signatureLifecycleExact": 20,
+        "overallExact": 88,
         "isRegulatoryCertification": false
       }
     },
     {
       "id": "V25_RRSIG_EXPIRING_SOON_BLOCKS_L4",
-      "description": "Expiring-soon RRSIG (24-72h) sets signatureLifecycle=60 and blocks LEVEL_4.",
+      "description": "Expiring-soon RRSIG (24-72h) sets signatureLifecycle=60, overall=91, and blocks LEVEL_4.",
       "input": {
         "checkReport": {
           "domain": "soon.example",
@@ -100,6 +104,8 @@
         "classification": "SIGNED_VALIDATED",
         "assuranceLevelCode": "LEVEL_3_CONTINUOUSLY_MONITORED",
         "assuranceLevel": 3,
+        "signatureLifecycleExact": 60,
+        "overallExact": 91,
         "isRegulatoryCertification": false
       }
     },
@@ -130,12 +136,14 @@
         "classification": "SIGNED_VALIDATED",
         "assuranceLevelCode": "LEVEL_2_DNSSEC_VALIDATED",
         "assuranceLevel": 2,
+        "chainOfTrustExact": 80,
+        "overallExact": 73,
         "isRegulatoryCertification": false
       }
     },
     {
       "id": "V27_UNKNOWN_DS_DIGEST99_FAIL_CLOSED",
-      "description": "Unknown parent DS digest type 99 fails closed (algorithmHygiene <= 40) and blocks LEVEL_4.",
+      "description": "Unknown parent DS digest type 99 fails closed (algorithmHygiene <= 40, overall=88) and blocks LEVEL_4.",
       "input": {
         "checkReport": {
           "domain": "unknown-ds.example",
@@ -165,6 +173,8 @@
         "classification": "SIGNED_VALIDATED",
         "assuranceLevelCode": "LEVEL_3_CONTINUOUSLY_MONITORED",
         "assuranceLevel": 3,
+        "algorithmHygieneMax": 40,
+        "overallExact": 88,
         "isRegulatoryCertification": false
       }
     },
@@ -198,6 +208,7 @@
         "classification": "SIGNED_VALIDATED",
         "assuranceLevelCode": "LEVEL_4_OPERATIONALLY_ASSURED",
         "assuranceLevel": 4,
+        "overallMin": 96,
         "isRegulatoryCertification": false
       }
     },
@@ -241,6 +252,7 @@
         "classification": "SIGNED_VALIDATED",
         "assuranceLevelCode": "LEVEL_4_OPERATIONALLY_ASSURED",
         "assuranceLevel": 4,
+        "overallMin": 96,
         "isRegulatoryCertification": false
       }
     },

@@ -20,13 +20,14 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Verify JSON syntax, RFC 7991 XML refs, and clean-room Python 22/22 conformance
+      - name: Verify JSON syntax, RFC 7991 XML refs, core 22/22, extended V23-V30, and crypto unit tests
         run: |
           python3 -B -c "
           import hashlib, json, pathlib, xml.etree.ElementTree as ET
           for p in [
               'schema/dg-dts-assessment.schema.json',
               'conformance/vectors.json',
+              'conformance/vectors-extended-v1.1.json',
               'crosswalk/REGULATORY-CROSSWALK.json',
           ]:
               json.loads(pathlib.Path(p).read_text(encoding='utf-8'))
@@ -43,8 +44,14 @@ jobs:
               assert not (refs - xrefs), f'{xml_file} Unused refs: {refs - xrefs}'
               assert not (xrefs - refs), f'{xml_file} Missing refs: {xrefs - refs}'
               print('XML_RFC7991_OK', xml_file, 'refs=', len(refs), 'xrefs=', len(xrefs))
-          print('VECTORS_SHA256=', hashlib.sha256(pathlib.Path('conformance/vectors.json').read_bytes()).hexdigest())
+          vec_sha = hashlib.sha256(pathlib.Path('conformance/vectors.json').read_bytes()).hexdigest()
+          assert vec_sha == '95869f2dfa5343104c760419241ca3d27c29c50ee8e30b2ba502ffd50430e381', f'vectors.json mutated: {vec_sha}'
+          print('VECTORS_SHA256=', vec_sha)
           "
           python3 -B reference/python/dg_dts_verifier.py \
             --vectors conformance/vectors.json \
             --schema schema/dg-dts-assessment.schema.json
+          python3 -B reference/python/dg_dts_verifier.py \
+            --vectors conformance/vectors-extended-v1.1.json \
+            --schema schema/dg-dts-assessment.schema.json
+          python3 -B reference/python/test_dnssec_crypto_ref.py -v

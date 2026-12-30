@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit & adversarial tests for dnssec_crypto_ref.py and extended vectors V23-V30."""
+"""Unit & adversarial negative tests for dnssec_crypto_ref.py and extended vectors V23-V30."""
 from __future__ import annotations
 
 import base64
@@ -17,21 +17,32 @@ import dg_dts_verifier as ver  # noqa: E402
 
 
 class DnssecCryptoRefTests(unittest.TestCase):
-    def test_owner_wire_canonical(self) -> None:
+    def test_owner_wire_canonical_and_root_and_rejections(self) -> None:
         self.assertEqual(cr.encode_owner_name_wire("EXAMPLE.COM."), b"\x07example\x03com\x00")
+        self.assertEqual(cr.encode_owner_name_wire("."), b"\x00")
+        self.assertEqual(cr.normalize_domain("."), ".")
         with self.assertRaises(ValueError):
             cr.encode_owner_name_wire("bad..example")
         with self.assertRaises(ValueError):
             cr.encode_owner_name_wire("a" * 64 + ".example")
+        with self.assertRaises(ValueError):
+            cr.normalize_domain("bank.example..")
+        with self.assertRaises(ValueError):
+            cr.normalize_domain("bank.example\n")
+        with self.assertRaises(ValueError):
+            cr.normalize_domain("bank.example\x00")
 
     def test_rfc4034_key_tag_and_ds_sha256_sha384(self) -> None:
-        # Synthetic deterministic 64-byte ECDSA P-256 public key
         pub_b64 = base64.b64encode(bytes(range(64))).decode("ascii")
         dk = cr.parse_dnskey_rdata(f"257 3 13 {pub_b64}")
         self.assertTrue(dk["isZoneKey"])
         self.assertTrue(dk["isSep"])
         self.assertFalse(dk["isRevoked"])
         self.assertEqual(dk["role"], "KSK")
+
+        # Root zone DS computation succeeds
+        d_root = cr.compute_ds_digest(".", dk, 2)
+        self.assertEqual(len(d_root), 64)
 
         d256 = cr.compute_ds_digest("bank.example", dk, 2)
         d384 = cr.compute_ds_digest("bank.example", dk, 4)
@@ -40,80 +51,150 @@ class DnssecCryptoRefTests(unittest.TestCase):
 
         ds256 = cr.parse_ds_rdata(f"{dk['keyTag']} 13 2 {d256}")
         self.assertTrue(cr.match_ds_to_dnskeys("bank.example", ds256, [dk])["matched"])
-        # Wrong domain must fail digest match
+        # Direct lowercase digest dict also matches (LOW-2)
+        ds_lower = dict(ds256, digest=d256.lower())
+        self.assertTrue(cr.match_ds_to_dnskeys("bank.example", ds_lower, [dk])["matched"])
+        # Missing rdataWire does not raise KeyError
+        self.assertFalse(cr.match_ds_to_dnskeys("bank.example", ds256, [{"isZoneKey": True, "protocol": 3}])["matched"])
+        # Wrong domain fails
         self.assertFalse(cr.match_ds_to_dnskeys("other.example", ds256, [dk])["matched"])
-
-        # Flip 1 nibble of digest -> fail
+        # Flip 1 nibble -> fail
         tampered = ("0" if d256[0] != "0" else "1") + d256[1:]
         ds_bad = cr.parse_ds_rdata(f"{dk['keyTag']} 13 2 {tampered}")
         self.assertFalse(cr.match_ds_to_dnskeys("bank.example", ds_bad, [dk])["matched"])
 
-    def test_rfc4034_appendix_b1_rsamd5_key_tag(self) -> None:
-        wire = bytes([0x01, 0x01, 0x03, 0x01, 0xAA, 0x12, 0x34, 0x56])
+    def test_rfc6840_alg1_key_tag_and_truncation_rejected(self) -> None:
+        # >= 9 bytes per RFC 3110
+        wire = bytes([0x01, 0x01, 0x03, 0x01, 0x01, 0x03, 0xAA, 0x12, 0x34, 0x56])
         self.assertEqual(cr.compute_key_tag(wire, 1), 0x1234)
+        with self.assertRaises(ValueError):
+            cr.compute_key_tag(bytes([0x01, 0x01, 0x03]))
+        with self.assertRaises(ValueError):
+            cr.compute_key_tag(bytes([0x01, 0x01, 0x03, 0x01, 0xAA, 0x12, 0x34, 0x56]), 1)
 
-    def test_revoked_nonzone_and_proto2_rejected(self) -> None:
+    def test_algorithm_grades_match_verifier(self) -> None:
+        for alg in (1, 3, 6, 7, 12):
+            self.assertEqual(cr.get_algorithm_info(alg)["grade"], "critical", f"alg={alg}")
+        self.assertEqual(cr.get_algorithm_info(5)["status"], "deprecated")
+        self.assertEqual(cr.get_algorithm_info(13)["grade"], "ok")
+
+    def test_revoked_nonzone_proto_base64_keylen_and_unicode_rejected(self) -> None:
         pub_b64 = base64.b64encode(bytes(range(64))).decode("ascii")
-        # Revoked bit (257 | 128 = 385)
         dk_rev = cr.parse_dnskey_rdata(f"385 3 13 {pub_b64}")
         self.assertTrue(dk_rev["isRevoked"])
         d256 = cr.compute_ds_digest("rev.example", dk_rev, 2)
         ds = cr.parse_ds_rdata(f"{dk_rev['keyTag']} 13 2 {d256}")
         self.assertFalse(cr.match_ds_to_dnskeys("rev.example", ds, [dk_rev])["matched"])
 
-        # Non-ZONE key (flags=0)
         dk_nz = cr.parse_dnskey_rdata(f"0 3 13 {pub_b64}")
         self.assertFalse(dk_nz["isZoneKey"])
         self.assertEqual(dk_nz["role"], "OTHER")
         self.assertFalse(cr.match_ds_to_dnskeys("nz.example", ds, [dk_nz])["matched"])
 
-        # Protocol != 3 rejected
+        # Fixed lengths for algs 13-16
+        self.assertEqual(cr.parse_dnskey_rdata("257 3 15 " + base64.b64encode(bytes(32)).decode("ascii"))["publicKeyBytes"], 32)
         with self.assertRaises(ValueError):
-            cr.parse_dnskey_rdata(f"257 2 13 {pub_b64}")
-
-        # Bad base64 rejected
+            cr.parse_dnskey_rdata("257 3 13 AAAA")  # 3B != 64B
+        with self.assertRaises(ValueError):
+            cr.parse_dnskey_rdata("257 3 13 AB==")  # non-canonical trailing pad bit
+        with self.assertRaises(ValueError):
+            cr.parse_dnskey_rdata(f"257 2 13 {pub_b64}")  # proto != 3
         with self.assertRaises(ValueError):
             cr.parse_dnskey_rdata("257 3 13 !!!notbase64!!!")
-
-    def test_ds_gost_and_bad_lengths_fail_closed(self) -> None:
         with self.assertRaises(ValueError):
-            cr.parse_ds_rdata("12345 13 2 DEADBEEF")  # too short for SHA-256
+            cr.parse_dnskey_rdata(f"٢٥٧ ٣ ١٣ {pub_b64}")  # Arabic-Indic digits (MED-2)
+        self.assertIsNone(cr._LABEL_RE.fullmatch("bank\n"))
+        self.assertIsNone(cr._HEX_RE.fullmatch("AA\n"))
+        self.assertIsNone(cr._B64_RE.fullmatch("AAAA\n"))
+
+    def test_ds_gost_bad_lengths_and_unicode_fail_closed(self) -> None:
+        with self.assertRaises(ValueError):
+            cr.parse_ds_rdata("12345 13 2 DEADBEEF")
+        with self.assertRaises(ValueError):
+            cr.parse_ds_rdata("12345 13 99 ABC")  # odd-length unknown digest (LOW-2)
+        with self.assertRaises(ValueError):
+            cr.parse_ds_rdata("١٢٣٤٥ ١٣ ٢ " + "AA" * 32)  # Arabic-Indic digits
         gost = cr.parse_ds_rdata("12345 12 3 " + "AB" * 32)
         self.assertEqual(gost["digestStatus"], "deprecated")
         self.assertFalse(cr.match_ds_to_dnskeys("g.example", gost, [])["matched"])
 
-    def test_rrsig_expiry_and_future_inception(self) -> None:
+    def test_rrsig_fields_expiry_root_and_rejections(self) -> None:
         now_ms = int(datetime.datetime(2026, 12, 30, 12, 0, tzinfo=datetime.timezone.utc).timestamp() * 1000)
-        exp = cr.parse_rrsig_rdata("SOA 13 2 3600 20261229120000 20261220120000 12345 bank.example. AAAA==", now_ms)
+        exp = cr.parse_rrsig_rdata("SOA 13 2 3600 20261229120000 20261220120000 12345 bank.example. AAAA", now_ms)
         self.assertTrue(exp["isExpired"])
         self.assertFalse(exp["isNotYetValid"])
-
-        fut = cr.parse_rrsig_rdata("SOA 13 2 3600 20270110120000 20270102120000 12345 bank.example. AAAA==", now_ms)
+        # Root signer '.' supported (MED-3)
+        root_sig = cr.parse_rrsig_rdata("DNSKEY 8 0 172800 20270110120000 20261220120000 20326 . AAAA", now_ms)
+        self.assertEqual(root_sig["signerName"], ".")
+        fut = cr.parse_rrsig_rdata("SOA 13 2 3600 20270110120000 20270102120000 12345 bank.example. AAAA", now_ms)
         self.assertTrue(fut["isNotYetValid"])
-        self.assertFalse(fut["isExpired"])
-
-        inv = cr.parse_rrsig_rdata("SOA 13 2 3600 20261220120000 20261229120000 12345 bank.example. AAAA==", now_ms)
+        inv = cr.parse_rrsig_rdata("SOA 13 2 3600 20261220120000 20261229120000 12345 bank.example. AAAA", now_ms)
         self.assertTrue(inv["invalidWindow"])
 
-    def test_nsec3param_optout_and_rfc9276(self) -> None:
-        p0 = cr.parse_nsec3param_rdata("1 0 0 -")
-        self.assertFalse(p0["optOut"])
-        self.assertFalse(p0["rfc9276HighIterations"])
-        p1 = cr.parse_nsec3param_rdata("1 1 12 AABBCC")
-        self.assertTrue(p1["optOut"])
-        self.assertTrue(p1["rfc9276HighIterations"])
-        self.assertEqual(p1["salt"], "AABBCC")
+        # MED-1 negative checks
+        for bad in (
+            "SOA -1 2 3600 20270101000000 20260101000000 12345 bank.example. AAAA",
+            "SOA 13 not_int 3600 20270101000000 20260101000000 12345 bank.example. AAAA",
+            "SOA 13 2 3600 20270101000000 20260101000000 999999 bank.example. AAAA",
+            "SOA 13 2 3600 20270101000000 20260101000000 12345 bank.example. not!base64",
+            "SOA 13 2 3600 99999999999 20260101000000 12345 bank.example. AAAA",
+            "SOA 13 2 3600 ٢٠٢٦١٢٣٠١٢٠٠٠٠ 20260101000000 12345 bank.example. AAAA",
+            "SOA 13 2 3600 ١٧٦٧٢٢٥٦٠٠ 20260101000000 12345 bank.example. AAAA",
+            "SOA 13 2 3600 20270101000000 20260101000000 12345 bank.example. AB==",
+            "SOA 13 2 3600 20270101000000 20260101000000 12345 bank.example. AAAA==",
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                cr.parse_rrsig_rdata(bad, now_ms)
         with self.assertRaises(ValueError):
-            cr.parse_nsec3param_rdata("1 0 0 ABC")  # odd-length hex salt
+            cr.parse_rrsig_rdata("SOA 13 2 3600 20270101000000 20260101000000 12345 bank.example. AAAA", True)  # bool now_ms
 
-    def test_owner_filter_blocks_cname_contamination(self) -> None:
+    def test_nsec3param_rfc5155_and_nsec3_flags(self) -> None:
+        # RFC 5155 §4.1.2: Flags MUST be 0 on NSEC3PARAM; non-zero -> mustIgnore=True (no optOut field!)
+        p0 = cr.parse_nsec3param_rdata("1 0 0 -")
+        self.assertFalse(p0["mustIgnore"])
+        self.assertFalse(p0["rfc9276HighIterations"])
+        self.assertFalse(p0["rfc9276HasSalt"])
+        self.assertNotIn("optOut", p0)
+
+        p1 = cr.parse_nsec3param_rdata("1 1 12 AABBCC")
+        self.assertTrue(p1["mustIgnore"])
+        self.assertTrue(p1["rfc9276HighIterations"])
+        self.assertTrue(p1["rfc9276HasSalt"])
+        self.assertEqual(p1["salt"], "AABBCC")
+        self.assertNotIn("optOut", p1)
+
+        # NSEC3 (RR type 50, §3.1.2) owns Opt-Out
+        self.assertTrue(cr.parse_nsec3_flags(1)["optOut"])
+        self.assertFalse(cr.parse_nsec3_flags(1)["reservedFlagsSet"])
+        self.assertTrue(cr.parse_nsec3_flags(2)["reservedFlagsSet"])
+        with self.assertRaises(ValueError):
+            cr.parse_nsec3_flags(256)
+
+        for bad in (
+            "1 0 0 ABC",             # odd-length hex salt
+            "999 0 0 -",             # hashAlg > 255
+            "1 256 0 -",             # flags > 255
+            "1 0 65536 -",           # iterations > 65535
+            "1 0 0 " + "AA" * 256,   # salt > 255 bytes
+            "١ ٠ ٠ -",               # Arabic-Indic digits
+        ):
+            with self.assertRaises(ValueError, msg=bad):
+                cr.parse_nsec3param_rdata(bad)
+
+    def test_owner_filter_strict_types_and_dots(self) -> None:
         answers = [
             {"name": "target.other.example.", "type": 48, "data": "257 3 13 AAAA"},
+            {"name": "bank.example.", "type": True, "data": "bool-type-spoof"},  # True == 1 must NOT match
+            {"name": "bank.example...", "type": 48, "data": "multi-dot-spoof"},
+            {"name": 12345, "type": 48, "data": "non-string-name"},
             {"name": "bank.example.", "type": 48, "data": "257 3 13 BBBB"},
         ]
         self.assertEqual(cr.filter_owner_rrs(answers, "bank.example", 48), ["257 3 13 BBBB"])
+        self.assertEqual(cr.filter_owner_rrs(answers, "bank.example", 1), [])
+        with self.assertRaises(ValueError):
+            cr.filter_owner_rrs(answers, "bank.example", True)  # type: ignore[arg-type]
 
-    def test_extended_vectors_v23_to_v30(self) -> None:
+    def test_extended_vectors_v23_to_v30_via_check_expectations(self) -> None:
         root = HERE.parent.parent
         vec_path = root / "conformance" / "vectors-extended-v1.1.json"
         schema = json.loads((root / "schema" / "dg-dts-assessment.schema.json").read_text(encoding="utf-8"))
@@ -121,26 +202,19 @@ class DnssecCryptoRefTests(unittest.TestCase):
         now_ms = ver.parse_iso_ms(suite["now_iso"])
         assert now_ms is not None
         self.assertEqual(len(suite["vectors"]), 8)
+        by_id = {}
         for v in suite["vectors"]:
             out = ver.evaluate_dns_trust_score(v["input"], now_ms=now_ms)
-            errs = ver.validate_json_schema(schema, schema, out)
-            self.assertEqual(errs, [], f"{v['id']} schema errors: {errs}")
-            exp = v["expect"]
-            self.assertEqual(out["classification"], exp["classification"], v["id"])
-            self.assertEqual(out["assuranceLevel"]["code"], exp["assuranceLevelCode"], v["id"])
-            self.assertEqual(out["assuranceLevel"]["level"], exp["assuranceLevel"], v["id"])
-            self.assertIs(out["isRegulatoryCertification"], False, v["id"])
-            if "overallMax" in exp:
-                self.assertLessEqual(out["scores"]["overallAssurance"], exp["overallMax"], v["id"])
-            if "recursiveValidationState" in exp:
-                self.assertEqual(out["recursiveValidation"]["state"], exp["recursiveValidationState"], v["id"])
+            errs = ver.check_expectations(out, v["expect"], schema)
+            self.assertEqual(errs, [], f"{v['id']} failed: {errs}")
+            by_id[v["id"]] = out
 
-        # Explicit extra assertion checks for V25/V26/V27 fine-grained fields
-        by_id = {v["id"]: ver.evaluate_dns_trust_score(v["input"], now_ms=now_ms) for v in suite["vectors"]}
-        self.assertEqual(by_id["V24_RRSIG_EXPIRING_IMMINENT_BLOCKS_L4"]["dimensions"]["technical"]["signatureLifecycle"], 20)
-        self.assertEqual(by_id["V25_RRSIG_EXPIRING_SOON_BLOCKS_L4"]["dimensions"]["technical"]["signatureLifecycle"], 60)
-        self.assertEqual(by_id["V26_STALE_EXTRA_DS_PENALIZED"]["dimensions"]["technical"]["chainOfTrust"], 80)
-        self.assertLessEqual(by_id["V27_UNKNOWN_DS_DIGEST99_FAIL_CLOSED"]["dimensions"]["technical"]["algorithmHygiene"], 40)
+        # Extra assertions beyond vector expect schema keys
+        v30 = by_id["V30_NEGATIVE_RESOLVER_COUNT_FAIL_CLOSED"]["recursiveValidation"]
+        self.assertEqual(v30["validatedResolvers"], 0)
+        self.assertEqual(v30["totalResolversChecked"], 0)
+        self.assertEqual(by_id["V26_STALE_EXTRA_DS_PENALIZED"]["dimensions"]["technical"]["keyManagement"], 65)
+        self.assertEqual(by_id["V26_STALE_EXTRA_DS_PENALIZED"]["dimensions"]["technical"]["delegationConsistency"], 75)
 
 
 if __name__ == "__main__":
