@@ -9,7 +9,8 @@ Hello DNSOP reviewers,
 
 We have published an independent draft specification, **DG-DTS v1.0-draft** (`draft-dexmond-dns-trust-standard-00`), seeking technical critique from DNS protocol engineers and operators:
 
-- Draft (Markdown & `xml2rfc` v3): https://dexmond.com/standards/dg-dts/draft-dexmond-dns-trust-standard-00.md
+- Open specification repository (CC-BY-4.0 / Apache-2.0): https://github.com/Dexmond-Technologies/dg-dts-spec
+- Draft (Markdown & `xml2rfc 3.35.0` v3 clean render): https://dexmond.com/standards/dg-dts/draft-dexmond-dns-trust-standard-00.md
 - XML source: https://dexmond.com/standards/dg-dts/draft-dexmond-dns-trust-standard-00.xml
 - JSON Schema (Draft 2020-12): https://dexmond.com/standards/dg-dts/dg-dts-assessment.schema.json
 - 22 deterministic conformance vectors (`RFC 2606 .example`, SHA-256 `95869f2d...e381`): https://dexmond.com/standards/dg-dts/vectors.json

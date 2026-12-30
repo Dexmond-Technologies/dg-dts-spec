@@ -12,7 +12,7 @@ Binary "DNSSEC enabled/disabled" reporting hides signed-but-broken zones (`SERVF
 ## Repository Layout
 | Path | Contents |
 |---|---|
-| `draft/draft-dexmond-dns-trust-standard-00.{md,xml}` | RFC-style Markdown & `xml2rfc` v3 (RFC 7991) draft (`NOT YET SUBMITTED` to IETF Datatracker) |
+| `draft/draft-dexmond-dns-trust-standard-00.{md,xml,txt,html}` | RFC-style Markdown, `xml2rfc 3.35.0` v3 XML, and cleanly rendered `.txt`/`.html` (`LINES_OVER_72=0`, `NOT YET SUBMITTED` to IETF Datatracker) |
 | `schema/dg-dts-assessment.schema.json` | JSON Schema Draft 2020-12 locking `isRegulatoryCertification: false` |
 | `conformance/vectors.json` | 22 deterministic RFC 2606 `.example` vectors (`SHA-256: 95869f2d...e381`) |
 | `conformance/check_conformance.mjs` | Zero-dependency Node.js conformance runner + Draft 2020-12 validator (local CLI only) |

@@ -43,6 +43,6 @@ An actual global standard cannot be declared by marketing copy. Standards such a
 | M1: RFC-style Draft + Schema + Crosswalk + Governance | Files committed, XML v3 / RFC 7991 + JSON valid, `RFC 9904/9905/9906/9615` + `NIST 800-81r3` accurate | **COMPLETE (audit-fixed)** |
 | M2: Offline Conformance Suite (`22/22` passing) | `check_conformance.mjs` (full Draft 2020-12 check) + `node:test` green | **COMPLETE (audit-fixed)** |
 | M3: Public `dexmond.com/standards/dg-dts/` Download Hub | All artifacts HTTP `200`, `RFC 8624` drift removed live | **Next step (website PR)** |
-| M4: Public Standalone Spec Repo (`dg-dts-spec`) | Clean repo live with CC-BY-4.0 / Apache-2.0 + CI | Pending owner approval |
-| M5: `idnits` + IETF Datatracker `-00` Submission | Live `datatracker.ietf.org` URL | Pending owner approval |
+| M4: Public Standalone Spec Repo (`dg-dts-spec`) | Clean repo live with CC-BY-4.0 / Apache-2.0 + CI | **COMPLETE (public)** |
+| M5: `xml2rfc` + IETF Datatracker `-00` Submission | `xml2rfc 3.35.0` clean (`LINES_OVER_72=0`); live Datatracker URL | Ready for human upload |
 | M6: ≥2 Independent Implementations + Peer Review Log | External PRs/reports logged in public disposition table | Not started |

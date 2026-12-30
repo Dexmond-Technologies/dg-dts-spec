@@ -1,8 +1,8 @@
-# Proposed Licensing Notice (Pending Owner Confirmation Before Public Push)
+# Licensing
 
-Before publishing this repository externally, confirm the license files to place at the repository root:
+This repository uses a dual open license to maximize both specification integrity and frictionless implementation:
 
-- **Specification text, XML draft, governance & crosswalks** (`draft/`, `crosswalk/`, `governance/`, `README.md`): Proposed **`CC-BY-4.0`** (Creative Commons Attribution 4.0 International — free to copy, translate, adapt, and implement with attribution).
-- **Schema, conformance vectors & reference verifiers** (`schema/`, `conformance/`, `reference/`): Proposed **`Apache-2.0`** (commercial-friendly with explicit patent grant).
+- **Specification text, XML draft, governance & crosswalks** (`draft/`, `crosswalk/`, `governance/`, `outreach/`, `README.md`, `CONTRIBUTING.md`, `SECURITY.md`): **Creative Commons Attribution 4.0 International (`CC-BY-4.0`)** — full verbatim text in [`LICENSE-CC-BY-4.0`](LICENSE-CC-BY-4.0).
+- **Schema, conformance vectors & reference verifiers** (`schema/`, `conformance/`, `reference/`): **Apache License 2.0 (`Apache-2.0`)** — full verbatim text in [`LICENSE-APACHE-2.0`](LICENSE-APACHE-2.0).
 
-Attach verbatim official SPDX license texts (`LICENSE-CC-BY-4.0`, `LICENSE-APACHE-2.0`) when creating the public repository.
+No trademark license or certification endorsement is granted by either license.
