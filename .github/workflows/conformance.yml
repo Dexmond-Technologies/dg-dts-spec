@@ -80,5 +80,5 @@ jobs:
 
       - name: Install optional crypto/DNS deps and run wire-level RRSIG chain tests
         run: |
-          python3 -m pip install --no-cache-dir "dnspython==2.6.1" "cryptography==44.0.1"
+          python3 -m pip install --no-cache-dir --require-hashes -r reference/python/requirements-wire.txt
           python3 -B reference/python/test_wire_chain_verifier.py -v
