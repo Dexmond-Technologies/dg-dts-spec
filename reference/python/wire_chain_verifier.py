@@ -428,6 +428,7 @@ def verify_chain_bundle(
     deprecated_algs_seen = False
     deprecated_sha1_ds_seen = False
     unsupported_ds_digests: list[int] = []
+    unverified_ds_algs: list[int] = []
     weak_rsa_seen = False
     current_trusted_keys: list[dict[str, Any]] = []
 
@@ -455,13 +456,18 @@ def verify_chain_bundle(
             child_ds_obj = ds_for_child.get(zone) if isinstance(ds_for_child.get(zone), dict) else {}
             raw_ds_list = child_ds_obj.get("ds") or []
             ds_rrsigs = child_ds_obj.get("dsRrsigs") or []
+            ds_q_status = child_ds_obj.get("dsQueryStatus")
             if not raw_ds_list:
+                is_nx = (type(ds_q_status) is int and ds_q_status == 3)
                 return _fail_result(
                     "UNSIGNED_UNPROVEN_DENIAL",
-                    f"no_ds_at_{parent_zone}_for_{zone}",
+                    f"nxdomain_at_{parent_zone}_for_{zone}" if is_nx else f"no_ds_at_{parent_zone}_for_{zone}",
                     bundle_sha,
                     links,
-                    {"authenticatedDenialVerified": False},
+                    {
+                        "authenticatedDenialVerified": False,
+                        "dsQueryStatus": ds_q_status if type(ds_q_status) is int else None,
+                    },
                 )
             ds_ver = verify_rrset_with_dnskeys(zone, "DS", raw_ds_list, ds_rrsigs, current_trusted_keys, parent_zone, now_epoch)
             if not ds_ver["verified"]:
@@ -474,6 +480,8 @@ def verify_chain_bundle(
                 try:
                     parsed_ds = cr.parse_ds_rdata(ds_txt)
                     parent_ds_list.append(parsed_ds)
+                    if parsed_ds["algorithm"] not in SUPPORTED_VERIFY_ALGS:
+                        unverified_ds_algs.append(parsed_ds["algorithm"])
                     if parsed_ds["digestType"] == 1:
                         deprecated_sha1_ds_seen = True
                     elif parsed_ds["digestType"] not in (2, 4):
@@ -495,7 +503,10 @@ def verify_chain_bundle(
                 f"unsupported_ds_digest_only:{zone}" if only_unsupported else f"ds_dnskey_mismatch:{zone}",
                 bundle_sha,
                 links,
-                {"unsupportedDsDigests": sorted(set(unsupported_ds_digests))},
+                {
+                    "unsupportedDsDigests": sorted(set(unsupported_ds_digests)),
+                    "unverifiedDsAlgorithms": sorted(set(unverified_ds_algs)),
+                },
             )
 
         dk_ver = verify_rrset_with_dnskeys(zone, "DNSKEY", raw_dks, dk_rrsigs, anchored_keys, zone, now_epoch)
@@ -546,6 +557,7 @@ def verify_chain_bundle(
         "deprecatedRfc9905": deprecated_algs_seen,
         "deprecatedSha1Ds": deprecated_sha1_ds_seen,
         "unsupportedDsDigests": sorted(set(unsupported_ds_digests)),
+        "unverifiedDsAlgorithms": sorted(set(unverified_ds_algs)),
         "weakRsaUnder2048": weak_rsa_seen,
         "wildcardExpanded": wildcard_expanded,
         "closestEncloserProofVerified": False if wildcard_expanded else None,
@@ -677,6 +689,7 @@ def fetch_chain_bundle_live(target_zone: str, target_rrtype: str = "SOA", doh_ur
             entry["dsForChild"][child] = {
                 "ds": _extract_typed(ds_resp, child, 43),
                 "dsRrsigs": _extract_rrsigs(ds_resp, child, "DS"),
+                "dsQueryStatus": ds_resp.get("Status"),
             }
         if zone == tgt_fqdn:
             t_code = int(dns.rdatatype.from_text(tgt_type))

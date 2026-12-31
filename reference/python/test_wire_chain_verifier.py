@@ -9,6 +9,7 @@ import pathlib
 import struct
 import sys
 import unittest
+from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -21,7 +22,7 @@ import dnssec_crypto_ref as cr  # noqa: E402
 import wire_chain_verifier as wcv  # noqa: E402
 
 from cryptography.hazmat.primitives import hashes, serialization  # noqa: E402
-from cryptography.hazmat.primitives.asymmetric import ec, ed25519, padding, rsa, utils  # noqa: E402
+from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, padding, rsa, utils  # noqa: E402
 
 
 def _make_dnskey_and_signer(alg: int, flags: int = 257, rsa_bits: int = 2048):
@@ -49,6 +50,30 @@ def _make_dnskey_and_signer(alg: int, flags: int = 257, rsa_bits: int = 2048):
 
         def sign_fn(data: bytes) -> bytes:
             return priv.sign(data)
+    elif alg == 16:
+        priv = ed448.Ed448PrivateKey.generate()
+        pk_bytes = priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+
+        def sign_fn(data: bytes) -> bytes:
+            return priv.sign(data)
+    elif alg == 5:
+        priv = rsa.generate_private_key(public_exponent=65537, key_size=rsa_bits)
+        pub = priv.public_key().public_numbers()
+        eb = pub.e.to_bytes((pub.e.bit_length() + 7) // 8, "big")
+        nb = pub.n.to_bytes((pub.n.bit_length() + 7) // 8, "big")
+        pk_bytes = bytes([len(eb)]) + eb + nb
+
+        def sign_fn(data: bytes) -> bytes:
+            return priv.sign(data, padding.PKCS1v15(), hashes.SHA1())
+    elif alg == 10:
+        priv = rsa.generate_private_key(public_exponent=65537, key_size=rsa_bits)
+        pub = priv.public_key().public_numbers()
+        eb = pub.e.to_bytes((pub.e.bit_length() + 7) // 8, "big")
+        nb = pub.n.to_bytes((pub.n.bit_length() + 7) // 8, "big")
+        pk_bytes = bytes([len(eb)]) + eb + nb
+
+        def sign_fn(data: bytes) -> bytes:
+            return priv.sign(data, padding.PKCS1v15(), hashes.SHA512())
     elif alg == 8:
         priv = rsa.generate_private_key(public_exponent=65537, key_size=rsa_bits)
         pub = priv.public_key().public_numbers()
@@ -279,6 +304,131 @@ class WireChainVerifierTests(unittest.TestCase):
         bn, an, _, _ = _build_3_level_chain(13, self.now)
         bn["zones"]["example."]["dsForChild"] = None
         self.assertEqual(wcv.verify_chain_bundle(bn, root_anchors_ds=an, now_epoch=self.now)["verdict"], "UNSIGNED_UNPROVEN_DENIAL")
+
+    def test_alg_5_10_16_and_ecdsa_order_bound_and_end_to_end_wildcard(self) -> None:
+        # Alg 10 (RSASHA512) and Alg 16 (Ed448) validate cleanly
+        for alg in (10, 16):
+            bundle, anchors, _, _ = _build_3_level_chain(alg, self.now)
+            res = wcv.verify_chain_bundle(bundle, root_anchors_ds=anchors, now_epoch=self.now)
+            self.assertEqual(res["verdict"], "WIRE_VALIDATED", f"alg={alg} {res}")
+            self.assertTrue(res["wireRrsigVerified"])
+
+        # Alg 5 (RSASHA1, deprecated under RFC 9905) flags WIRE_VALIDATED_DEPRECATED_ALG
+        b5, a5, _, _ = _build_3_level_chain(5, self.now)
+        r5 = wcv.verify_chain_bundle(b5, root_anchors_ds=a5, now_epoch=self.now)
+        self.assertEqual(r5["verdict"], "WIRE_VALIDATED_DEPRECATED_ALG", r5)
+        self.assertTrue(r5["deprecatedRfc9905"])
+
+        # ECDSA r == P256_ORDER rejected
+        _, dk13, _ = _make_dnskey_and_signer(13, 257)
+        pub13, _ = wcv._dnskey_to_public_key(13, base64.b64decode(dk13["publicKeyBase64"]))
+        bad_sig = wcv.P256_ORDER.to_bytes(32, "big") + (1).to_bytes(32, "big")
+        self.assertFalse(wcv._verify_raw_signature(13, pub13, bad_sig, b"test"))
+
+        # End-to-end wildcard expansion -> WIRE_VALIDATED_WILDCARD_UNPROVEN_DENIAL
+        bw, aw, _, _ = _build_3_level_chain(13, self.now)
+        inc, exp = self.now - 3600, self.now + 86400
+        parts = bw["zones"]["bank.example."]["dnskeys"][0]
+        # Replace target RRset with wildcard-label-count signature (labels=1 on bank.example. => 1 < 2)
+        b_txt, b_dk, b_sign = _make_dnskey_and_signer(13, 257)
+        bw["zones"]["bank.example."]["dnskeys"] = [b_txt]
+        bw["zones"]["bank.example."]["dnskeyRrsigs"] = [_sign_rrset("bank.example.", "DNSKEY", [b_txt], "bank.example.", b_dk["keyTag"], 13, b_sign, inc, exp)]
+        tld_txt, tld_dk, tld_sign = _make_dnskey_and_signer(13, 257)
+        new_bds = f"{b_dk['keyTag']} 13 2 {cr.compute_ds_digest('bank.example.', b_dk, 2)}"
+        bw["zones"]["example."]["dnskeys"] = [tld_txt]
+        bw["zones"]["example."]["dnskeyRrsigs"] = [_sign_rrset("example.", "DNSKEY", [tld_txt], "example.", tld_dk["keyTag"], 13, tld_sign, inc, exp)]
+        bw["zones"]["example."]["dsForChild"]["bank.example."] = {
+            "ds": [new_bds],
+            "dsRrsigs": [_sign_rrset("bank.example.", "DS", [new_bds], "example.", tld_dk["keyTag"], 13, tld_sign, inc, exp)],
+        }
+        root_txt, root_dk, root_sign = _make_dnskey_and_signer(13, 257)
+        new_tds = f"{tld_dk['keyTag']} 13 2 {cr.compute_ds_digest('example.', tld_dk, 2)}"
+        bw["zones"]["."]["dnskeys"] = [root_txt]
+        bw["zones"]["."]["dnskeyRrsigs"] = [_sign_rrset(".", "DNSKEY", [root_txt], ".", root_dk["keyTag"], 13, root_sign, inc, exp)]
+        bw["zones"]["."]["dsForChild"]["example."] = {
+            "ds": [new_tds],
+            "dsRrsigs": [_sign_rrset("example.", "DS", [new_tds], ".", root_dk["keyTag"], 13, root_sign, inc, exp)],
+        }
+        aw2 = (f"{root_dk['keyTag']} 13 2 {cr.compute_ds_digest('.', root_dk, 2)}",)
+        soa = bw["zones"]["bank.example."]["targetRecords"][0]
+        bw["zones"]["bank.example."]["targetRrsigs"] = [_sign_rrset("bank.example.", "SOA", [soa], "bank.example.", b_dk["keyTag"], 13, b_sign, inc, exp, labels=1)]
+        rw = wcv.verify_chain_bundle(bw, root_anchors_ds=aw2, now_epoch=self.now)
+        self.assertEqual(rw["verdict"], "WIRE_VALIDATED_WILDCARD_UNPROVEN_DENIAL", rw)
+        self.assertTrue(rw["wildcardExpanded"])
+        self.assertIs(rw["closestEncloserProofVerified"], False)
+        _ = parts
+
+    def test_ds_query_status_nxdomain_and_unverified_ds_alg_telemetry(self) -> None:
+        # dsQueryStatus=3 distinguishes NXDOMAIN from NOERROR NODATA
+        bnx, anx, _, _ = _build_3_level_chain(13, self.now)
+        bnx["zones"]["example."]["dsForChild"]["bank.example."] = {"ds": [], "dsRrsigs": [], "dsQueryStatus": 3}
+        rnx = wcv.verify_chain_bundle(bnx, root_anchors_ds=anx, now_epoch=self.now)
+        self.assertEqual(rnx["verdict"], "UNSIGNED_UNPROVEN_DENIAL")
+        self.assertEqual(rnx["dsQueryStatus"], 3)
+        self.assertTrue(rnx["reason"].startswith("nxdomain_at_"))
+
+        # Mixed DS set: valid alg 13 + unverified alg 17 -> WIRE_VALIDATED with unverifiedDsAlgorithms=[17]
+        bm, am, bank_dk, _ = _build_3_level_chain(13, self.now)
+        inc, exp = self.now - 3600, self.now + 86400
+        tld_txt, tld_dk, tld_sign = _make_dnskey_and_signer(13, 257)
+        root_txt, root_dk, root_sign = _make_dnskey_and_signer(13, 257)
+        valid_ds = bm["zones"]["example."]["dsForChild"]["bank.example."]["ds"][0]
+        unknown_ds = f"{bank_dk['keyTag']} 17 2 {'BB' * 32}"
+        bm["zones"]["example."]["dnskeys"] = [tld_txt]
+        bm["zones"]["example."]["dnskeyRrsigs"] = [_sign_rrset("example.", "DNSKEY", [tld_txt], "example.", tld_dk["keyTag"], 13, tld_sign, inc, exp)]
+        bm["zones"]["example."]["dsForChild"]["bank.example."] = {
+            "ds": [valid_ds, unknown_ds],
+            "dsRrsigs": [_sign_rrset("bank.example.", "DS", [valid_ds, unknown_ds], "example.", tld_dk["keyTag"], 13, tld_sign, inc, exp)],
+        }
+        new_tds = f"{tld_dk['keyTag']} 13 2 {cr.compute_ds_digest('example.', tld_dk, 2)}"
+        bm["zones"]["."]["dnskeys"] = [root_txt]
+        bm["zones"]["."]["dnskeyRrsigs"] = [_sign_rrset(".", "DNSKEY", [root_txt], ".", root_dk["keyTag"], 13, root_sign, inc, exp)]
+        bm["zones"]["."]["dsForChild"]["example."] = {
+            "ds": [new_tds],
+            "dsRrsigs": [_sign_rrset("example.", "DS", [new_tds], ".", root_dk["keyTag"], 13, root_sign, inc, exp)],
+        }
+        am2 = (f"{root_dk['keyTag']} 13 2 {cr.compute_ds_digest('.', root_dk, 2)}",)
+        rm = wcv.verify_chain_bundle(bm, root_anchors_ds=am2, now_epoch=self.now)
+        self.assertEqual(rm["verdict"], "WIRE_VALIDATED", rm)
+        self.assertEqual(rm["unverifiedDsAlgorithms"], [17])
+
+    def test_mocked_doh_json_cd1_rejects_tc_servfail_oversize_http_error(self) -> None:
+        class _FakeResp:
+            def __init__(self, status: int, body: bytes):
+                self.status = status
+                self._body = body
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self, n: int = -1) -> bytes:
+                return self._body[:n] if n >= 0 else self._body
+
+        for label, resp in [
+            ("http500", _FakeResp(500, b"{}")),
+            ("oversize", _FakeResp(200, b"x" * (wcv.MAX_DOH_BYTES + 5))),
+            ("tc_true", _FakeResp(200, json.dumps({"Status": 0, "TC": True}).encode())),
+            ("servfail", _FakeResp(200, json.dumps({"Status": 2, "TC": False}).encode())),
+            ("non_dict", _FakeResp(200, b"[]")),
+        ]:
+            fake_opener = mock.MagicMock()
+            fake_opener.open.return_value = resp
+            with mock.patch("urllib.request.build_opener", return_value=fake_opener):
+                with self.assertRaises(ValueError, msg=label):
+                    wcv._doh_json_cd1("https://cloudflare-dns.com/dns-query", "example.", "DS")
+
+        # Valid Status=0 response passes and sends cd=1 & do=1
+        seen_urls: list[str] = []
+        fake_opener = mock.MagicMock()
+        def _capture_open(req, timeout=8):
+            seen_urls.append(req.full_url)
+            return _FakeResp(200, json.dumps({"Status": 0, "TC": False, "AD": True, "Answer": []}).encode())
+        fake_opener.open.side_effect = _capture_open
+        with mock.patch("urllib.request.build_opener", return_value=fake_opener):
+            out = wcv._doh_json_cd1("https://cloudflare-dns.com/dns-query", "example.", "DS")
+        self.assertEqual(out["Status"], 0)
+        self.assertIn("cd=1", seen_urls[0])
+        self.assertIn("do=1", seen_urls[0])
 
 
 if __name__ == "__main__":
